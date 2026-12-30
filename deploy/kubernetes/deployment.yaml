@@ -1,0 +1,77 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dsh-dbcheck
+  labels:
+    app.kubernetes.io/name: dsh-dbcheck
+spec:
+  # 定时巡检调度器在每个进程内独立运行：多副本会导致同一计划被重复触发；
+  # 且 SQLite 状态库在 ReadWriteOnce PVC 上无法被多个 Pod 共享，故固定单副本。
+  # 确需横向扩容时，请改用外部 MySQL/PostgreSQL 存储后端，并自行保证调度不重复（当前未内置选主）。
+  replicas: 1
+  # 单副本 + RWO 卷：先停旧 Pod 再起新 Pod，避免新旧两个 Pod 同时挂载同一个卷
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: dsh-dbcheck
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: dsh-dbcheck
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000        # 镜像里的 node 用户（官方 node 镜像 uid=1000）
+        runAsGroup: 1000
+        fsGroup: 1000          # 让挂载卷对 node 用户可写
+      containers:
+        - name: dsh-dbcheck
+          # 换成你的镜像仓库地址，如 registry.example.com/dsh-dbcheck:0.3.0（或用 kustomization 的 images 统一改）
+          image: dsh-dbcheck:0.3.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: dsh-dbcheck-config
+            # Secret 可选：不存在也能启动（走 SQLite 默认，密钥自动生成到 /data/secret.key）
+            - secretRef:
+                name: dsh-dbcheck-secret
+                optional: true
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          readinessProbe:
+            httpGet:
+              path: /dbcheck/api/meta
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /dbcheck/api/meta
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "192Mi"
+            limits:
+              cpu: "1000m"
+              memory: "768Mi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false   # 需要时可改 true，但要给 /tmp 等挂 emptyDir
+            capabilities:
+              drop: ["ALL"]
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: dsh-dbcheck-data

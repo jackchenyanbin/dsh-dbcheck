@@ -1,0 +1,60 @@
+# dsh-dbcheck 数据库巡检面板 · systemd 服务单元（Linux 物理机 / 虚拟机常驻部署）
+#
+# 入口是 scripts/dev-server.mjs：构造最小 Cordis ctx 复用 index.js 的真实后端路由，
+# 前端在浏览器侧装配 React 19 加载构建好的 client.js，同源提供 /dbcheck/*（免 CORS），
+# 与 Docker / K8s 部署共用同一入口，行为与插件内一致。
+#
+# 安装步骤见 docs/DEPLOY.md「2. Linux 物理机部署」。概要：
+#   sudo useradd --system --home /opt/dsh-dbcheck --shell /usr/sbin/nologin dsh-dbcheck
+#   sudo mkdir -p /var/lib/dsh-dbcheck /etc/dsh-dbcheck
+#   sudo chown -R dsh-dbcheck:dsh-dbcheck /var/lib/dsh-dbcheck
+#   # 把仓库放到 /opt/dsh-dbcheck 后：npm ci && npm run build（构建需可写，先临时放开或用安装用户）
+#   sudo cp deploy/systemd/dsh-dbcheck.service /etc/systemd/system/
+#   sudo cp deploy/systemd/dsh-dbcheck.env.example /etc/dsh-dbcheck/dsh-dbcheck.env  # 按需修改
+#   sudo chown dsh-dbcheck:dsh-dbcheck /etc/dsh-dbcheck/dsh-dbcheck.env && sudo chmod 600 /etc/dsh-dbcheck/dsh-dbcheck.env
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now dsh-dbcheck
+#   systemctl status dsh-dbcheck ; journalctl -u dsh-dbcheck -f
+
+[Unit]
+Description=dsh-dbcheck 数据库巡检面板
+Documentation=https://github.com/souvc/dsh-dbcheck
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 专用非 root 用户 / 组（安装步骤里创建）
+User=dsh-dbcheck
+Group=dsh-dbcheck
+# 代码目录：仓库根（已执行 npm ci + npm run build）
+WorkingDirectory=/opt/dsh-dbcheck
+# 非敏感运行配置（HOST/PORT/NODE_ENV/DSH_DBCHECK_DIR/DSH_DBCHECK_STORE 等）
+EnvironmentFile=/etc/dsh-dbcheck/dsh-dbcheck.env
+# node 路径按 `which node` 结果调整（nodesource 安装通常是 /usr/bin/node；nvm 需写绝对路径）
+ExecStart=/usr/bin/node scripts/dev-server.mjs
+Restart=on-failure
+RestartSec=5
+
+# 状态目录需可写（SQLite 库 state.db、store.json、密钥 secret.key）；代码目录只读即可
+ReadWritePaths=/var/lib/dsh-dbcheck
+
+# 安全加固：整盘只读、仅上面的 ReadWritePaths 可写；/tmp 私有；禁提权、禁访问 home
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+
+# 需要 PDF 导出（调用本机 Chromium/Chrome 无头打印）时：先安装浏览器，并在 env 里设
+# DSH_DBCHECK_CHROME 指向可执行文件；strict 只读不影响调用，无需放开 ProtectSystem。
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=dsh-dbcheck
+
+[Install]
+WantedBy=multi-user.target

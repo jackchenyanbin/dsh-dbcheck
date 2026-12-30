@@ -107,7 +107,7 @@ console.log('基础接口')
 
   ok(changelog.status === 200, 'GET /api/changelog 200')
   ok(changelog.body.versions.length >= 1, `更新历史 ${changelog.body.versions.length} 个版本`)
-  ok(changelog.body.versions[0].version === 'v0.2.4', '最新版本 v0.2.4')
+  ok(changelog.body.versions[0].version === 'v0.3.0', '最新版本 v0.3.0')
   ok(changelog.body.versions[0].body.includes('-'), '版本正文保留列表')
 
   const rules = await call('/api/rules?type=mysql')
@@ -473,11 +473,9 @@ console.log('定时巡检')
   ok(scheduledRuns.some((item) => item.trigger === 'schedule'), '历史摘要带定时标记')
 
   // 调度器：到期计划会被触发，并跳过未开补跑的错过任务
-  const { readState, writeState } = await import('../lib/store.js')
-  const state = readState()
+  const { getScheduleRow, updateScheduleRunState } = await import('../lib/store.js')
 
-  state.schedules = state.schedules.map((item) => (item.id === schedule.id ? { ...item, nextRunAt: Date.now() - 1000, catchUp: true } : item))
-  writeState(state)
+  await updateScheduleRunState(schedule.id, { nextRunAt: Date.now() - 1000, catchUp: true })
   clearRunning()
 
   const fired = []
@@ -487,22 +485,69 @@ console.log('定时巡检')
 
   ok(triggered.includes(schedule.id) && fired.includes(schedule.id), '到期计划被调度器触发')
 
-  const missed = readState().schedules.map((item) => (item.id === schedule.id ? { ...item, catchUp: false, nextRunAt: Date.now() - 120_000 } : item))
-
-  writeState({ ...readState(), schedules: missed })
+  await updateScheduleRunState(schedule.id, { catchUp: false, nextRunAt: Date.now() - 120_000 })
   clearRunning()
 
   // 启动时间设为 60 秒前：计划时间早于「启动 - 20 秒」，属于关闭期间错过的任务
   const skipped = await tickSchedules(async () => { fired.push('should-not-run') }, { startedAt: Date.now() - 60_000 })
 
   ok(skipped.length === 0 && !fired.includes('should-not-run'), '未开补跑的错过任务只推进时间不执行')
-  ok(readState().schedules.find((item) => item.id === schedule.id).nextRunAt > Date.now(), '错过后下次时间已推进')
+  ok((await getScheduleRow(schedule.id)).nextRunAt > Date.now(), '错过后下次时间已推进')
 
   const removed = await call(`/api/schedules?id=${encodeURIComponent(schedule.id)}`, { method: 'DELETE' })
 
   ok(removed.status === 200 && (await call('/api/schedules')).body.schedules.length === 0, '删除计划')
 
   await call(`/api/sources?id=${encodeURIComponent(target)}`, { method: 'DELETE' })
+}
+
+console.log('存储后端状态与切换')
+{
+  const status = await call('/api/store')
+
+  ok(status.status === 200 && status.body.store.driver === 'sqlite', 'GET /api/store 返回当前后端 sqlite')
+  ok(status.body.available.sqlite === true, '可用后端标记 SQLite')
+  ok(typeof status.body.store.location === 'string' && status.body.store.location.endsWith('state.db'), '返回存储位置')
+  ok(status.body.store.initialized === true, '启动后标记为已初始化')
+  ok(!('password' in status.body.store) && !('password' in (status.body.store.conn ?? {})), '存储状态不含密码字段')
+  ok(typeof status.body.store.keySource === 'string' && status.body.store.keySource.length > 0, '存储状态返回密钥来源')
+  ok(status.body.secrets && typeof status.body.secrets.total === 'number' && typeof status.body.secrets.encrypted === 'number' && typeof status.body.secrets.plaintext === 'number', '返回密码加密统计')
+  ok(Array.isArray(status.body.warnings) && status.body.warnings.length >= 1, '已初始化时给出运行中警告')
+
+  const badMethod = await call('/api/store', { method: 'POST' })
+
+  ok(badMethod.status === 405, 'POST /api/store 被拒绝')
+
+  const tested = await call('/api/store/test', { method: 'POST', body: JSON.stringify({ driver: 'sqlite' }) })
+
+  ok(tested.status === 200 && tested.body.ok === true, '测试 SQLite 后端连接成功')
+
+  const needConfirm = await call('/api/store/switch', { method: 'POST', body: JSON.stringify({ driver: 'sqlite' }) })
+
+  ok(needConfirm.status === 200 && needConfirm.body.needConfirm === true, '未确认时返回需要确认')
+  ok(Array.isArray(needConfirm.body.warnings) && needConfirm.body.warnings.length >= 1, '确认响应带警告文案')
+
+  const switched = await call('/api/store/switch', { method: 'POST', body: JSON.stringify({ driver: 'sqlite', confirm: true }) })
+
+  ok(switched.status === 200 && switched.body.ok === true, '确认后切换成功')
+  ok(switched.body.needsRestart === true, '切换后提示需要重启')
+  ok(switched.body.store.driver === 'sqlite', '切换后后端仍为 sqlite')
+
+  const reloadBadMethod = await call('/api/store/reload', { method: 'GET' })
+
+  ok(reloadBadMethod.status === 405, 'GET /api/store/reload 被拒绝')
+
+  const reloadNeedConfirm = await call('/api/store/reload', { method: 'POST', body: JSON.stringify({}) })
+
+  ok(reloadNeedConfirm.status === 200 && reloadNeedConfirm.body.needConfirm === true, '重载未确认时返回需要确认')
+  ok(Array.isArray(reloadNeedConfirm.body.warnings) && reloadNeedConfirm.body.warnings.length >= 1, '重载确认响应带警告文案')
+
+  const reloaded = await call('/api/store/reload', { method: 'POST', body: JSON.stringify({ confirm: true }) })
+
+  ok(reloaded.status === 200 && reloaded.body.ok === true, '确认后重载成功')
+  ok(reloaded.body.needsRestart === false, '重载不需要重启进程')
+  ok(reloaded.body.changed === false, '磁盘配置未变时重载标记 changed=false')
+  ok(reloaded.body.store.driver === 'sqlite', '重载后后端仍为 sqlite')
 }
 
 console.log('agent 工具')
@@ -523,6 +568,10 @@ console.log('agent 工具')
 }
 
 server.close()
+
+const { closeStore } = await import('../lib/store.js')
+
+await closeStore()
 
 if (failed) {
   console.error(`\n${failed} 项接口自检未通过`)

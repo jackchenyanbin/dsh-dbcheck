@@ -1,0 +1,14 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: dsh-dbcheck
+  labels:
+    app.kubernetes.io/name: dsh-dbcheck
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: dsh-dbcheck
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http

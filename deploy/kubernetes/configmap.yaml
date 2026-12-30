@@ -1,0 +1,26 @@
+# 非敏感运行配置。切外部数据库存储时改 DSH_DBCHECK_STORE 并补对应连接参数（密码放 Secret）。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dsh-dbcheck-config
+  labels:
+    app.kubernetes.io/name: dsh-dbcheck
+data:
+  HOST: "0.0.0.0"
+  PORT: "8080"
+  NODE_ENV: "production"
+  # SQLite（默认）：库文件落在 /data/state.db，由 PVC 持久化
+  DSH_DBCHECK_DIR: "/data"
+  DSH_DBCHECK_STORE: "sqlite"
+  # —— 改用外部 MySQL 存储后端时，取消下面注释并把密码放进 Secret ——
+  # DSH_DBCHECK_STORE: "mysql"
+  # DSH_DBCHECK_MYSQL_HOST: "mysql.default.svc.cluster.local"
+  # DSH_DBCHECK_MYSQL_PORT: "3306"
+  # DSH_DBCHECK_MYSQL_USER: "dbcheck"
+  # DSH_DBCHECK_MYSQL_DATABASE: "dsh_dbcheck"
+  # —— 改用外部 PostgreSQL 存储后端时 ——
+  # DSH_DBCHECK_STORE: "postgres"
+  # DSH_DBCHECK_PG_HOST: "postgres.default.svc.cluster.local"
+  # DSH_DBCHECK_PG_PORT: "5432"
+  # DSH_DBCHECK_PG_USER: "dbcheck"
+  # DSH_DBCHECK_PG_DATABASE: "dsh_dbcheck"

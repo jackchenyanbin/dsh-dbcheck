@@ -3,6 +3,8 @@ node_modules/
 
 # 预览与构建中间产物（npm run preview 可重新生成）
 .preview/
+# 本地交互开发服务器的隔离状态（npm run dev 可重新生成）
+.devserver/
 *.tmp
 *.bak
 *.db
@@ -17,3 +19,4 @@ state.json
 .env.local
 .DS_Store
 Thumbs.db
+.idea/

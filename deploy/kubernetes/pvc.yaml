@@ -1,0 +1,15 @@
+# SQLite 状态库与加密密钥的持久卷。
+# 单副本 + ReadWriteOnce：先停旧 Pod 再起新 Pod（Deployment 用 Recreate 策略），避免卷被两个 Pod 同时挂载。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dsh-dbcheck-data
+  labels:
+    app.kubernetes.io/name: dsh-dbcheck
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  # storageClassName: standard   # 按集群实际存储类填写；留空用集群默认

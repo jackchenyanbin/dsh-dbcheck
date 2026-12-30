@@ -3,6 +3,8 @@
     const PANEL_ID = 'dbcheck'
     const API_BASE = `${typeof location === 'undefined' ? '' : location.origin}/dbcheck/`
     const ACTIVE_KEY = 'dsh-dbcheck:active'
+    /** 页签状态持久化键（sessionStorage，仅当前浏览器会话内保留，关闭标签页自然失效） */
+    const TABS_KEY = 'dsh-dbcheck:tabs'
     const TYPE_LABEL = Object.fromEntries(ENGINES.map((engine) => [engine.key, engine.label]))
     const TYPE_TONE = Object.fromEntries(ENGINES.map((engine) => [engine.key, engine.tone]))
     const TYPE_SHORT = Object.fromEntries(ENGINES.map((engine) => [engine.key, engine.short]))
@@ -46,6 +48,52 @@
       ['rules', '规则库', 'sliders'],
       ['templates', '报告模板', 'copy'],
     ]
+
+    /** 页签标题：视图键 → 中文名（含设置页） */
+    const TAB_LABELS = { ...Object.fromEntries(VIEWS.map(([key, label]) => [key, label])), settings: '设置' }
+    /** 页签图标：视图键 → 图标名（含设置页） */
+    const TAB_ICONS = { ...Object.fromEntries(VIEWS.map(([key, , icon]) => [key, icon])), settings: 'gear' }
+    /** 固定首页页签，不可关闭 */
+    const HOME_TAB = 'overview'
+
+    /**
+     * 从 sessionStorage 恢复上次打开的页签与激活视图，做健壮性校验后返回。
+     * 读取失败 / 解析失败 / 非数组 / 含无效键 / 缺首页等异常一律安全回退默认，
+     * 并保证首页始终存在、激活页签一定在页签列表中。
+     * @returns {{tabs: string[], view: string}} 恢复的页签状态
+     */
+    function readSavedTabs() {
+      const fallback = { tabs: [HOME_TAB], view: HOME_TAB }
+
+      let raw = null
+
+      try {
+        raw = window.sessionStorage.getItem(TABS_KEY)
+      } catch {
+        return fallback
+      }
+
+      if (!raw) return fallback
+
+      let saved = null
+
+      try {
+        saved = JSON.parse(raw)
+      } catch {
+        return fallback
+      }
+
+      if (!saved || !Array.isArray(saved.tabs)) return fallback
+
+      const validKeys = new Set(Object.keys(TAB_LABELS))
+      // 过滤无效键并去重，保留原顺序
+      const cleaned = saved.tabs.filter((key, index) => typeof key === 'string' && validKeys.has(key) && saved.tabs.indexOf(key) === index)
+      // 首页必须存在：缺失则补到最前
+      const tabs = cleaned.includes(HOME_TAB) ? cleaned : [HOME_TAB, ...cleaned]
+      const view = typeof saved.view === 'string' && tabs.includes(saved.view) ? saved.view : HOME_TAB
+
+      return { tabs, view }
+    }
 
     /**
      * 按类型取一份常用默认表单（端口/用户/库来自 lib/types.js）
@@ -480,6 +528,40 @@
           )
           : null,
         h('div', { className: `db-card-body${props.flush ? ' is-flush' : ''}` }, props.children),
+      )
+    }
+
+    /**
+     * 数据源信息标头：页面级展示当前巡检结果来自哪个数据源（名称 + 类型 + 地址 + 默认库）
+     * @param {{result: object}} props 参数
+     * @returns {object|null} 标头
+     */
+    function SourceHeader(props) {
+      const result = props.result
+
+      if (!result) return null
+
+      const address = result.host
+        ? `${result.host}${result.port ? `:${result.port}` : ''}`
+        : (result.database || '本地文件')
+      const showDatabase = Boolean(result.host && result.database)
+
+      return h(
+        'div',
+        { className: 'db-srchead' },
+        h(
+          'div',
+          { className: 'db-srchead-title' },
+          h('span', { className: `db-type db-type-${TYPE_TONE[result.type] ?? 'mysql'}` }, typeIcon(result.type), TYPE_LABEL[result.type] ?? result.type),
+          h('b', { className: 'db-srchead-name', title: result.name }, result.name),
+          result.demo ? h('span', { className: 'db-demo-note' }, '演示') : null,
+        ),
+        h(
+          'div',
+          { className: 'db-srchead-meta' },
+          h('span', { className: 'db-srchead-item', title: address }, h('em', null, '地址'), h('b', null, address)),
+          showDatabase ? h('span', { className: 'db-srchead-item', title: result.database }, h('em', null, '默认库'), h('b', null, result.database)) : null,
+        ),
       )
     }
 
@@ -1123,7 +1205,7 @@
 
     /**
      * 问题清单
-     * @param {{findings: Array<object>, filters: object, onFilter: Function, onOpen: Function}} props 参数
+     * @param {{result: object, findings: Array<object>, filters: object, onFilter: Function, onOpen: Function}} props 参数
      * @returns {object} 组件
      */
     function Findings(props) {
@@ -1162,6 +1244,7 @@
       return h(
         Page,
         null,
+        h(SourceHeader, { result: props.result }),
         h(
           Stats,
           null,
@@ -1376,6 +1459,7 @@
       return h(
         Page,
         null,
+        h(SourceHeader, { result: props.result }),
         h(
           FilterBar,
           {
@@ -2851,7 +2935,28 @@
                   { key: 'off', label: '已暂停', count: all.length - enabled.length },
                 ],
               }),
-              right: h('span', { className: 'db-toolbar-count' }, `共 ${list.length} 个计划`),
+              right: h(
+                'span',
+                { className: 'db-toolbar-tools' },
+                h(
+                  'span',
+                  { className: 'db-sched-autorefresh' },
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      role: 'switch',
+                      'aria-checked': String(props.autoRefresh),
+                      title: '勾选后每 30 秒自动刷新计划列表',
+                      className: `db-switch ${props.autoRefresh ? 'is-on' : ''}`,
+                      onClick: () => props.onAutoRefresh(!props.autoRefresh),
+                    },
+                    h('i', null),
+                  ),
+                  h('span', { className: 'db-sched-autorefresh-label', onClick: () => props.onAutoRefresh(!props.autoRefresh) }, '自动刷新'),
+                ),
+                h('span', { className: 'db-toolbar-count' }, `共 ${list.length} 个计划`),
+              ),
             },
           ),
           list.length
@@ -3220,9 +3325,267 @@
       )
     }
 
+    /* ---- 设置·存储后端 ---- */
+
+    const STORE_LABEL = { sqlite: 'SQLite', mysql: 'MySQL', postgres: 'PostgreSQL' }
+    const STORE_DEFAULTS = {
+      mysql: { host: '127.0.0.1', port: '3306', user: 'root', database: 'dsh_dbcheck' },
+      postgres: { host: '127.0.0.1', port: '5432', user: 'postgres', database: 'dsh_dbcheck' },
+    }
+    const KEY_SOURCE_LABEL = {
+      env: '环境变量 DSH_DBCHECK_SECRET_KEY',
+      file: '数据目录 secret.key',
+      generated: '首次自动生成 · 数据目录 secret.key',
+    }
+
+    /**
+     * 设置·存储：展示当前后端与位置，支持切换 SQLite / MySQL / PostgreSQL（含连接测试与切换）
+     * @param {{status: object, available: object, warnings: Array<string>, secrets: object, onTest: Function, onSwitch: Function, onReload: Function}} props 参数
+     * @returns {object} 组件
+     */
+    function StorePanel(props) {
+      const status = props.status ?? {}
+      const available = props.available ?? {}
+      const warnings = props.warnings ?? []
+      const secrets = props.secrets ?? null
+      const conn0 = status.conn ?? {}
+      const [driver, setDriver] = useState(status.driver ?? 'sqlite')
+      const [conn, setConn] = useState({
+        host: conn0.host ?? STORE_DEFAULTS[status.driver]?.host ?? '127.0.0.1',
+        port: conn0.port ?? STORE_DEFAULTS[status.driver]?.port ?? '',
+        user: conn0.user ?? STORE_DEFAULTS[status.driver]?.user ?? '',
+        database: conn0.database ?? STORE_DEFAULTS[status.driver]?.database ?? '',
+        password: '',
+      })
+      const [testing, setTesting] = useState(false)
+      const [switching, setSwitching] = useState(false)
+      const [testResult, setTestResult] = useState(null)
+      const [switchResult, setSwitchResult] = useState(null)
+      const [reloading, setReloading] = useState(false)
+      const [reloadResult, setReloadResult] = useState(null)
+
+      const update = (patch) => setConn((current) => ({ ...current, ...patch }))
+
+      /**
+       * 选一个目标后端：切到当前后端时回填已有连接参数，否则用默认值
+       * @param {string} next 后端
+       */
+      const pick = (next) => {
+        setDriver(next)
+        setTestResult(null)
+        setSwitchResult(null)
+        setReloadResult(null)
+
+        if (next === 'sqlite') return
+
+        const base = next === status.driver ? conn0 : {}
+        const fallback = STORE_DEFAULTS[next] ?? {}
+
+        setConn({
+          host: base.host ?? fallback.host ?? '127.0.0.1',
+          port: base.port ?? fallback.port ?? '',
+          user: base.user ?? fallback.user ?? '',
+          database: base.database ?? fallback.database ?? '',
+          password: '',
+        })
+      }
+
+      const payload = () => ({ driver, host: conn.host, port: conn.port, user: conn.user, database: conn.database, password: conn.password })
+
+      const doTest = async () => {
+        setTestResult(null)
+        setTesting(true)
+
+        try {
+          setTestResult(await props.onTest(payload()))
+        } catch (error) {
+          setTestResult({ ok: false, error: error.message })
+        } finally {
+          setTesting(false)
+        }
+      }
+
+      const doSwitch = async () => {
+        setSwitchResult(null)
+        setSwitching(true)
+
+        try {
+          const result = await props.onSwitch(driver === 'sqlite' ? { driver } : payload())
+
+          if (result?.cancelled) return
+
+          setSwitchResult(result)
+
+          if (result?.ok) {
+            setTestResult(null)
+            setConn((current) => ({ ...current, password: '' }))
+          }
+        } catch (error) {
+          setSwitchResult({ ok: false, error: error.message })
+        } finally {
+          setSwitching(false)
+        }
+      }
+
+      const doReload = async () => {
+        setReloadResult(null)
+        setReloading(true)
+
+        try {
+          const result = await props.onReload()
+
+          if (result?.cancelled) return
+
+          setReloadResult(result)
+        } catch (error) {
+          setReloadResult({ ok: false, error: error.message })
+        } finally {
+          setReloading(false)
+        }
+      }
+
+      const remote = driver !== 'sqlite'
+      const unavailable = remote && available[driver] === false
+      // 与当前后端「同类型且连接参数未改」才算当前后端；改了 host/port/user/database 或填了密码即可切换（支持同类型改配）
+      const connUnchanged = !remote || (
+        String(conn.host ?? '') === String(conn0.host ?? '')
+        && String(conn.port ?? '') === String(conn0.port ?? '')
+        && String(conn.user ?? '') === String(conn0.user ?? '')
+        && String(conn.database ?? '') === String(conn0.database ?? '')
+        && !conn.password
+      )
+      const isCurrent = driver === status.driver && connUnchanged
+
+      return h(
+        'div',
+        { className: 'db-store' },
+        h(
+          'section',
+          { className: 'db-store-current' },
+          h(
+            'div',
+            { className: 'db-store-current-head' },
+            h(Icon, { name: 'database', size: 15 }),
+            h('b', null, '当前存储后端'),
+            status.initialized ? h(Tag, { tone: 'ok' }, '已初始化') : h(Tag, { tone: 'info' }, '未初始化'),
+          ),
+          h(
+            'div',
+            { className: 'db-store-current-body' },
+            h('span', { className: 'db-store-driver' }, STORE_LABEL[status.driver] ?? status.driver),
+            h('code', { className: 'db-store-loc', title: status.location }, status.location),
+            status.passwordSet ? h('span', { className: 'db-store-pw' }, '已配置密码') : null,
+          ),
+          h(
+            'div',
+            { className: 'db-store-secrets' },
+            h(
+              'div',
+              { className: 'db-store-secret-row' },
+              h('span', { className: 'db-store-secret-label' }, '密钥来源'),
+              h('span', { className: 'db-store-secret-value' }, KEY_SOURCE_LABEL[status.keySource] ?? '尚未生成（首次加密时自动创建）'),
+            ),
+            h(
+              'div',
+              { className: 'db-store-secret-row' },
+              h('span', { className: 'db-store-secret-label' }, '密码加密'),
+              secrets
+                ? (secrets.total === 0
+                  ? h('span', { className: 'db-store-secret-value' }, '暂无设置密码的数据源')
+                  : secrets.plaintext > 0
+                    ? h('span', { className: 'db-store-secret-value is-warn' }, `${secrets.encrypted} 个已加密 · ${secrets.plaintext} 个待迁移（明文），可运行 npm run migrate-secrets 批量加密`)
+                    : h('span', { className: 'db-store-secret-value is-ok' }, `${secrets.encrypted} 个数据源密码已全部加密`))
+                : h('span', { className: 'db-store-secret-value' }, '状态未知（存储后端暂不可用）'),
+            ),
+          ),
+        ),
+
+        warnings.length
+          ? h(
+            'div',
+            { className: 'db-store-warn' },
+            h(Icon, { name: 'alert', size: 14 }),
+            h('ul', null, warnings.map((text, index) => h('li', { key: index }, text))),
+          )
+          : null,
+
+        h(
+          'section',
+          { className: 'db-store-choose' },
+          h('h3', null, '切换存储方式'),
+          h(
+            'div',
+            { className: 'db-store-options' },
+            ['sqlite', 'mysql', 'postgres'].map((key) => h(
+              'label',
+              {
+                key,
+                className: `db-store-opt${driver === key ? ' is-active' : ''}${available[key] === false ? ' is-off' : ''}`,
+              },
+              h('input', { type: 'radio', name: 'db-store-driver', checked: driver === key, onChange: () => pick(key) }),
+              h('span', { className: 'db-store-opt-name' }, STORE_LABEL[key]),
+              h('span', { className: 'db-store-opt-note' }, available[key] === false ? '驱动未就绪' : (key === status.driver ? '当前使用中' : key === 'sqlite' ? '本机文件' : '外部数据库')),
+            )),
+          ),
+
+          remote
+            ? h(
+              'div',
+              { className: 'db-store-form' },
+              h(
+                'div',
+                { className: 'db-row' },
+                h('label', { className: 'db-field db-field-grow' }, h('span', { className: 'db-field-label' }, '主机'), h('input', { value: conn.host, placeholder: '127.0.0.1', onChange: (event) => update({ host: event.target.value }) })),
+                h('label', { className: 'db-field db-field-port' }, h('span', { className: 'db-field-label' }, '端口'), h('input', { value: conn.port, placeholder: driver === 'postgres' ? '5432' : '3306', onChange: (event) => update({ port: event.target.value }) })),
+              ),
+              h(
+                'div',
+                { className: 'db-row' },
+                h('label', { className: 'db-field db-field-grow' }, h('span', { className: 'db-field-label' }, '账号'), h('input', { value: conn.user, autoComplete: 'off', placeholder: driver === 'postgres' ? 'postgres' : 'root', onChange: (event) => update({ user: event.target.value }) })),
+                h('label', { className: 'db-field db-field-grow' }, h('span', { className: 'db-field-label' }, '密码'), h('input', { type: 'password', value: conn.password, autoComplete: 'new-password', placeholder: isCurrent && status.passwordSet ? '留空沿用当前密码' : '连接密码', onChange: (event) => update({ password: event.target.value }) })),
+              ),
+              h('label', { className: 'db-field' }, h('span', { className: 'db-field-label' }, '数据库'), h('input', { value: conn.database, placeholder: 'dsh_dbcheck', onChange: (event) => update({ database: event.target.value }) })),
+              h('p', { className: 'db-tip' }, '切换时插件会先连上目标库并自动建库建表（若不存在）；验证失败会自动退回当前存储，不会影响现有数据。'),
+            )
+            : h('p', { className: 'db-tip' }, 'SQLite 使用本机文件（默认落在状态目录下的 state.db），无需连接参数，需 Node 22.5+。'),
+
+          unavailable
+            ? h('div', { className: 'db-test-result is-bad' }, `当前环境缺少 ${STORE_LABEL[driver]} 驱动，请先在插件目录 npm install 后再切换。`)
+            : null,
+
+          testResult
+            ? h('div', { className: `db-test-result ${testResult.ok ? 'is-ok' : 'is-bad'}` }, testResult.ok ? '连接测试成功，可以完成建表初始化' : `连接测试失败：${testResult.error}`)
+            : null,
+
+          switchResult
+            ? h('div', { className: `db-test-result ${switchResult.ok ? 'is-ok' : 'is-bad'}` }, switchResult.ok ? `已切换到 ${STORE_LABEL[switchResult.driver ?? driver] ?? driver}` : `切换失败，已自动退回原存储：${switchResult.error}`)
+            : null,
+
+          switchResult?.ok && switchResult.needsRestart
+            ? h('div', { className: 'db-store-restart' }, h(Icon, { name: 'info', size: 14 }), h('span', null, '切换已即时生效；为确保所有后台任务与连接完全切到新存储，建议重启 Harness。原后端的数据不会自动迁移到新后端。'))
+            : null,
+
+          reloadResult
+            ? h('div', { className: `db-test-result ${reloadResult.ok ? 'is-ok' : 'is-bad'}` }, reloadResult.ok ? (reloadResult.changed ? `已按最新配置重载为 ${STORE_LABEL[reloadResult.store?.driver ?? status.driver] ?? reloadResult.store?.driver ?? status.driver}` : `配置未变化，仍为 ${STORE_LABEL[status.driver] ?? status.driver}（无需重启）`) : `重载失败，已自动退回原存储：${reloadResult.error}`)
+            : null,
+
+          h(
+            'div',
+            { className: 'db-store-actions' },
+            h('button', { type: 'button', className: 'db-btn', disabled: reloading || switching || testing, onClick: doReload }, reloading ? h('span', { className: 'db-spin' }) : h(Icon, { name: 'refresh', size: 13 }), reloading ? '重载中…' : '重载配置'),
+            remote
+              ? h('button', { type: 'button', className: 'db-btn', disabled: testing || switching || unavailable, onClick: doTest }, testing ? h('span', { className: 'db-spin' }) : h(Icon, { name: 'bolt', size: 13 }), testing ? '测试中…' : '测试连接')
+              : null,
+            h('span', { className: 'db-spacer' }),
+            h('button', { type: 'button', className: 'db-btn db-btn-primary', disabled: switching || testing || unavailable || isCurrent, onClick: doSwitch }, switching ? h('span', { className: 'db-spin' }) : h(Icon, { name: 'check', size: 13 }), switching ? '切换中…' : (isCurrent ? '当前后端' : '保存并切换')),
+          ),
+        ),
+      )
+    }
+
     /**
      * 设置：左侧纵向页签 + 右侧单列卡片
-     * @param {{meta: object, changelog: object, tab: string, onTab: Function, onLoadChangelog: Function}} props 参数
+     * @param {{meta: object, changelog: object, store: object, tab: string, onTab: Function, onLoadChangelog: Function, onLoadStore: Function, onTestStore: Function, onSwitchStore: Function, onReloadStore: Function}} props 参数
      * @returns {object} 组件
      */
     function SettingsView(props) {
@@ -3243,6 +3606,12 @@
           { type: 'button', className: `db-settings-tab ${tab === 'about' ? 'is-active' : ''}`, onClick: () => props.onTab('about') },
           h(Icon, { name: 'info', size: 14 }),
           '关于我们',
+        ),
+        h(
+          'button',
+          { type: 'button', className: `db-settings-tab ${tab === 'store' ? 'is-active' : ''}`, onClick: () => { props.onTab('store'); if (tab !== 'store') props.onLoadStore() } },
+          h(Icon, { name: 'database', size: 14 }),
+          '存储',
         ),
         h(
           'button',
@@ -3308,7 +3677,31 @@
         h(
           'div',
           { className: 'db-settings-panel' },
-          tab === 'about' ? about : h(ChangelogTimeline, { versions: props.changelog?.versions ?? [], loading: props.changelog?.loading ?? false }),
+          tab === 'about'
+            ? about
+            : tab === 'store'
+              ? (props.store?.status
+                ? h(StorePanel, {
+                  status: props.store.status,
+                  available: props.store.available,
+                  warnings: props.store.warnings,
+                  secrets: props.store.secrets,
+                  onTest: props.onTestStore,
+                  onSwitch: props.onSwitchStore,
+                  onReload: props.onReloadStore,
+                })
+                : h(
+                  'div',
+                  { className: 'db-store' },
+                  h(
+                    'div',
+                    { className: 'db-store-loading' },
+                    props.store?.loading ? h('span', { className: 'db-spin' }) : null,
+                    h('span', null, props.store?.loading ? '正在读取存储状态…' : '存储状态尚未加载'),
+                    props.store?.loading ? null : h('button', { type: 'button', className: 'db-btn', onClick: props.onLoadStore }, '重新加载'),
+                  ),
+                ))
+              : h(ChangelogTimeline, { versions: props.changelog?.versions ?? [], loading: props.changelog?.loading ?? false }),
         ),
       )
     }
@@ -3329,7 +3722,11 @@
       const [runs, setRuns] = useState([])
       const [activeId, setActiveId] = useState('')
       const [result, setResult] = useState(null)
-      const [view, setView] = useState('overview')
+      const [restoredTabs] = useState(readSavedTabs)
+      const [view, setView] = useState(restoredTabs.view)
+      const [tabs, setTabs] = useState(restoredTabs.tabs)
+      const [tabMenu, setTabMenu] = useState(null)
+      const dragTab = useRef(null)
       const [booting, setBooting] = useState(true)
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
@@ -3348,16 +3745,28 @@
       const templatePreviewRequest = useRef(0)
       const [scheduleState, setScheduleState] = useState({ schedules: [], loading: false, saving: false })
       const [changelog, setChangelog] = useState({ versions: [], loading: false })
+      const [store, setStore] = useState({ status: null, available: {}, warnings: [], secrets: null, loading: false })
       const [settingsTab, setSettingsTab] = useState('about')
       const [scheduleEditing, setScheduleEditing] = useState(null)
       const [scheduleDialog, setScheduleDialog] = useState(false)
       const [, setClock] = useState(Date.now())
+      const [autoRefresh, setAutoRefresh] = useState(false)
       const [testing, setTesting] = useState('')
       const [testResults, setTestResults] = useState({})
       const [expanded, setExpanded] = useState({})
       const showToast = useCallback((message, tone = 'ok') => {
         setToast({ message, tone })
         window.setTimeout(() => setToast((current) => (current && current.message === message ? null : current)), 3200)
+      }, [])
+
+      /**
+       * 打开（或激活）一个页签：不存在则追加到页签栏末尾，并切为当前视图。
+       * 稳定引用（仅依赖 setter），供 run / openRules / openRun 等 useCallback 内部导航复用。
+       * @param {string} key 视图键
+       */
+      const openTab = useCallback((key) => {
+        setTabs((current) => (current.includes(key) ? current : [...current, key]))
+        setView(key)
       }, [])
 
       /**
@@ -3559,6 +3968,76 @@
       }, [showToast])
 
       /**
+       * 读取当前存储后端状态
+       */
+      const loadStore = useCallback(async () => {
+        setStore((current) => ({ ...current, loading: true }))
+
+        try {
+          const body = await api('api/store')
+
+          setStore({ status: body.store, available: body.available ?? {}, warnings: body.warnings ?? [], secrets: body.secrets ?? null, loading: false })
+        } catch (cause) {
+          setStore((current) => ({ ...current, loading: false }))
+          showToast(cause.message, 'bad')
+        }
+      }, [showToast])
+
+      /**
+       * 测试一个候选存储后端连接
+       * @param {object} payload 连接参数
+       * @returns {Promise<object>} 结果
+       */
+      const testStore = useCallback((payload) => api('api/store/test', { method: 'POST', body: JSON.stringify(payload) }), [])
+
+      /**
+       * 切换存储后端：命中运行中警告时确认后再切
+       * @param {object} payload 连接参数
+       * @returns {Promise<object>} 结果
+       */
+      const switchStore = useCallback(async (payload) => {
+        let body = await api('api/store/switch', { method: 'POST', body: JSON.stringify(payload) })
+
+        if (body.needConfirm) {
+          const confirmed = window.confirm(`切换存储方式前请注意：\n\n${body.warnings.join('\n')}\n\n切换会先验证新存储可连接并建表，失败会自动退回当前存储。确定继续吗？`)
+
+          if (!confirmed) return { cancelled: true }
+
+          body = await api('api/store/switch', { method: 'POST', body: JSON.stringify({ ...payload, confirm: true }) })
+        }
+
+        await loadStore()
+
+        if (body.ok) showToast(`已切换到 ${body.store?.driver ?? ''}，建议重启以完全生效`, 'ok')
+        else showToast(body.error ?? '切换失败', 'bad')
+
+        return body
+      }, [loadStore, showToast])
+
+      /**
+       * 重载存储配置：重新读取 store.json / 环境变量并热替换后端，命中运行中警告时先确认
+       * @returns {Promise<object>} 结果
+       */
+      const reloadStore = useCallback(async () => {
+        let body = await api('api/store/reload', { method: 'POST', body: JSON.stringify({}) })
+
+        if (body.needConfirm) {
+          const confirmed = window.confirm(`重载存储配置前请注意：\n\n${body.warnings.join('\n')}\n\n重载会按最新的 store.json 或环境变量热替换当前后端，验证失败会自动退回，无需重启进程。确定继续吗？`)
+
+          if (!confirmed) return { cancelled: true }
+
+          body = await api('api/store/reload', { method: 'POST', body: JSON.stringify({ confirm: true }) })
+        }
+
+        await loadStore()
+
+        if (body.ok) showToast(body.changed ? `已按最新配置重载为 ${body.store?.driver ?? ''}` : '配置未变化，已刷新存储状态', 'ok')
+        else showToast(body.error ?? '重载失败', 'bad')
+
+        return body
+      }, [loadStore, showToast])
+
+      /**
        * 读取更新历史
        */
       const loadChangelog = useCallback(async () => {
@@ -3681,7 +4160,7 @@
         const id = targetId || activeId
 
         if (!id) {
-          setView('sources')
+          openTab('sources')
           return
         }
 
@@ -3716,7 +4195,7 @@
 
             setResult(done)
             setActiveId(id)
-            setView('overview')
+            openTab('overview')
             setDetail(null)
             setExpanded({ basic: true, params: true })
 
@@ -3750,7 +4229,7 @@
         } finally {
           setBusy(false)
         }
-      }, [activeId, meta, refresh, showToast])
+      }, [activeId, meta, refresh, showToast, openTab])
 
       useEffect(() => {
         let alive = true
@@ -3809,19 +4288,43 @@
         }
       }, [])
 
-      // 定时页：倒计时每 30 秒刷新；有计划正在执行时 3 秒刷新一次状态
-      const scheduleRunning = scheduleState.schedules.some((item) => item.running)
+      // 页签状态写入 sessionStorage：刷新后据此恢复已打开页签与激活视图（隐私模式写失败不影响功能）
+      useEffect(() => {
+        try {
+          window.sessionStorage.setItem(TABS_KEY, JSON.stringify({ tabs, view }))
+        } catch {
+          // 忽略：隐私模式 / 存储不可用
+        }
+      }, [tabs, view])
 
+      // 刷新恢复：若恢复出的激活页签需要懒加载数据，按与手动点击页签一致的方式补拉一次（仅首次挂载）
+      useEffect(() => {
+        if (view === 'rules' && !ruleState.rules.length) loadRules(ruleState.type, ruleState.product)
+        else if (view === 'templates' && !templateState.templates.length) loadTemplates(templateState.format)
+        else if (view === 'schedule') loadSchedules(true)
+        else if (view === 'settings') {
+          if (settingsTab === 'changelog' && !changelog.versions.length) loadChangelog()
+          if (settingsTab === 'store' && !store.status) loadStore()
+        }
+      }, [])
+
+      // 定时页：本地倒计时每 30 秒重算一次，仅驱动「下次执行」相对时间展示刷新，不请求接口
       useEffect(() => {
         if (view !== 'schedule') return undefined
 
-        const timer = window.setInterval(() => {
-          setClock(Date.now())
-          loadSchedules(true)
-        }, scheduleRunning ? 3000 : 30_000)
+        const timer = window.setInterval(() => setClock(Date.now()), 30_000)
 
         return () => window.clearInterval(timer)
-      }, [view, scheduleRunning, loadSchedules])
+      }, [view])
+
+      // 定时页：仅在勾选「自动刷新」且停留在该视图时，每 30 秒拉一次计划列表；取消勾选或离开即清理定时器
+      useEffect(() => {
+        if (!autoRefresh || view !== 'schedule') return undefined
+
+        const timer = window.setInterval(() => loadSchedules(true), 30_000)
+
+        return () => window.clearInterval(timer)
+      }, [autoRefresh, view, loadSchedules])
 
       const activeSource = useMemo(() => {
         if (!activeId) return null
@@ -3958,9 +4461,9 @@
       const openRules = useCallback(() => {
         const type = result?.type ?? activeSource?.type ?? 'mysql'
 
-        setView('rules')
+        openTab('rules')
         loadRules(familyOf(type), type)
-      }, [result, activeSource, loadRules])
+      }, [result, activeSource, loadRules, openTab])
 
       /**
        * 打开历史记录（失败记录直接看日志）
@@ -3991,14 +4494,14 @@
 
           setResult(body.result)
           setActiveId(runItem.sourceId)
-          setView('overview')
+          openTab('overview')
           setExpanded({ basic: true, params: true })
         } catch (cause) {
           showToast(cause.message, 'bad')
         } finally {
           setBusy(false)
         }
-      }, [showToast])
+      }, [showToast, openTab])
 
       /**
        * 删除历史
@@ -4041,7 +4544,6 @@
         sources: sources.length,
         rules: ruleState.stats?.total ?? meta?.ruleStats?.total ?? meta?.totalRules ?? null,
       }
-      const viewLabel = (VIEWS.find(([key]) => key === view) ?? [null, '总览'])[1]
       const railItem = (key, label, icon) => h(
         'button',
         {
@@ -4050,7 +4552,7 @@
           className: `db-nav-item db-rail-item ${view === key ? 'is-active' : ''}`,
           title: label,
           onClick: () => {
-            setView(key)
+            openTab(key)
             if (key === 'rules' && !ruleState.rules.length) loadRules(ruleState.type, ruleState.product)
             if (key === 'templates' && !templateState.templates.length) loadTemplates(templateState.format)
             if (key === 'schedule') loadSchedules(true)
@@ -4060,6 +4562,261 @@
         h('span', { className: 'db-nav-label' }, label),
         countsForRail[key] !== null ? h('i', { className: 'db-nav-badge' }, countsForRail[key]) : null,
       )
+
+      /**
+       * 关闭一个页签（首页不可关）；关的是当前页时优先激活右邻，否则左邻
+       * @param {string} key 视图键
+       */
+      const closeTab = (key) => {
+        if (key === HOME_TAB) return
+
+        const index = tabs.indexOf(key)
+        const next = tabs.filter((item) => item !== key)
+
+        setTabs(next)
+        setTabMenu(null)
+
+        if (view === key) setView(next[index] ?? next[index - 1] ?? HOME_TAB)
+      }
+
+      /**
+       * 只保留首页与指定页签
+       * @param {string} key 视图键
+       */
+      const closeOtherTabs = (key) => {
+        setTabs(key === HOME_TAB ? [HOME_TAB] : [HOME_TAB, key])
+        setView(key)
+        setTabMenu(null)
+      }
+
+      /**
+       * 关闭指定页签右侧的全部页签
+       * @param {string} key 视图键
+       */
+      const closeTabsToRight = (key) => {
+        const index = tabs.indexOf(key)
+        const next = tabs.slice(0, index + 1)
+
+        setTabs(next)
+        setTabMenu(null)
+
+        if (!next.includes(view)) setView(key)
+      }
+
+      /**
+       * 关闭全部页签，回到首页
+       */
+      const closeAllTabs = () => {
+        setTabs([HOME_TAB])
+        setView(HOME_TAB)
+        setTabMenu(null)
+      }
+
+      /**
+       * 拖拽排序：把 fromKey 移到 toKey 位置
+       * @param {string} fromKey 拖起页签
+       * @param {string} toKey 目标页签
+       */
+      const reorderTab = (fromKey, toKey) => {
+        dragTab.current = null
+
+        if (!fromKey || fromKey === toKey) return
+
+        setTabs((current) => {
+          const next = current.slice()
+          const from = next.indexOf(fromKey)
+          const to = next.indexOf(toKey)
+
+          if (from < 0 || to < 0) return current
+
+          next.splice(from, 1)
+          next.splice(to, 0, fromKey)
+
+          return next
+        })
+      }
+
+      /**
+       * 渲染一个页签（图标 + 标签 + 关闭），支持点击激活、拖拽排序、右键菜单
+       * @param {string} key 视图键
+       * @returns {object} 页签节点
+       */
+      const tabNode = (key) => {
+        const label = TAB_LABELS[key] ?? key
+        const closable = key !== HOME_TAB
+
+        return h(
+          'div',
+          {
+            key,
+            className: `db-wtab${key === view ? ' is-active' : ''}`,
+            title: label,
+            draggable: true,
+            onClick: () => openTab(key),
+            onContextMenu: (event) => {
+              event.preventDefault()
+              setTabMenu({ key, x: event.clientX, y: event.clientY })
+            },
+            onDragStart: () => { dragTab.current = key },
+            onDragOver: (event) => event.preventDefault(),
+            onDrop: (event) => { event.preventDefault(); reorderTab(dragTab.current, key) },
+            onDragEnd: () => { dragTab.current = null },
+          },
+          h('span', { className: 'db-wtab-icon' }, h(Icon, { name: TAB_ICONS[key] ?? 'grid', size: 13 })),
+          h('span', { className: 'db-wtab-label' }, label),
+          closable
+            ? h(
+              'button',
+              {
+                type: 'button',
+                className: 'db-wtab-close',
+                'aria-label': `关闭${label}`,
+                onClick: (event) => { event.stopPropagation(); closeTab(key) },
+              },
+              h(Icon, { name: 'x', size: 11 }),
+            )
+            : null,
+        )
+      }
+
+      /**
+       * 渲染指定视图的内容，供 keep-alive 多页签逐个挂载（各页签独立保留组件状态与滚动）
+       * @param {string} viewKey 视图键
+       * @returns {object} 视图节点
+       */
+      const renderView = (viewKey) => (viewKey === 'overview'
+        ? result
+          ? h(Overview, {
+            result,
+            runs: allRuns,
+            onOpenFinding: openFinding,
+            onNav: (next, patch) => {
+              openTab(next)
+              if (patch) setFilters((current) => ({ ...current, ...patch }))
+            },
+            onExport: exportAs,
+            onRun: () => run(),
+            busy,
+            onCopy: async (value) => showToast((await copyText(value)) ? '已复制' : '复制失败', 'ok'),
+          })
+          : h(
+            Page,
+            null,
+            h(
+              Card,
+              null,
+              h(Empty, {
+                icon: 'shield',
+                title: activeSource ? '这个数据源还没有巡检记录' : '先选一个数据源',
+                desc: activeSource
+                  ? '跑一次只读巡检，几十秒就能拿到健康评分、风险清单和修复建议。'
+                  : '添加数据库连接，或先用演示实例看看效果。',
+                children: [
+                  activeSource
+                    ? h('button', { key: 'run', type: 'button', className: 'db-btn db-btn-primary', onClick: () => run(), disabled: busy }, h(Icon, { name: 'play', size: 13 }), '立即巡检')
+                    : null,
+                  h('button', { key: 'sources', type: 'button', className: 'db-btn', onClick: () => openTab('sources') }, h(Icon, { name: 'plus', size: 13 }), '管理数据源'),
+                  h('button', { key: 'demo', type: 'button', className: 'db-btn', onClick: () => run('demo-mysql', true) }, '跑一遍演示'),
+                ],
+              }),
+            ),
+          )
+        : viewKey === 'findings'
+          ? result
+            ? h(Findings, { result, findings, filters, onFilter: (patch) => setFilters((current) => ({ ...current, ...patch })), onOpen: openFinding })
+            : h(Page, null, h(Card, null, h(Empty, { icon: 'list', title: '还没有可看的问题清单', desc: '先跑一次巡检。' })))
+          : viewKey === 'facts'
+            ? result
+              ? h(Facts, {
+                result,
+                expanded,
+                onToggle: (key) => setExpanded((current) => ({ ...current, [key]: current[key] === false })),
+              })
+              : h(Page, null, h(Card, null, h(Empty, { icon: 'table', title: '还没有采集明细', desc: '先跑一次巡检。' })))
+            : viewKey === 'history'
+              ? h(History, { runs: allRuns, trendRuns: scopedRuns.length ? scopedRuns : allRuns, onOpen: openRun, onDelete: deleteRun })
+              : viewKey === 'rules'
+                ? h(RulesView, {
+                  type: ruleState.type,
+                  product: ruleState.product,
+                  families: meta?.families,
+                  rules: ruleState.rules,
+                  stats: ruleState.stats,
+                  loading: ruleState.loading,
+                  saving: ruleState.saving,
+                  onType: loadRules,
+                  onProduct: (product) => loadRules(ruleState.type, product),
+                  onToggle: (rule, enabled) => patchRule(rule, { enabled }),
+                  onSeverity: (rule, severity) => patchRule(rule, { severity }),
+                  onReset: resetRuleConfig,
+                })
+                : viewKey === 'templates'
+                  ? h(TemplatesView, {
+                    templates: templateState.templates,
+                    variables: templateState.variables,
+                    presets: templateState.presets,
+                    preset: templateState.preset,
+                    format: templateState.format,
+                    loading: templateState.loading,
+                    saving: templateState.saving,
+                    onFormat: (format) => setTemplateState((current) => ({ ...current, format })),
+                    onPreset: selectPresetBody,
+                    onPreview: previewTemplatePreset,
+                    onSave: saveTemplateBody,
+                    onReset: resetTemplateBody,
+                  })
+                  : viewKey === 'schedule'
+                    ? h(ScheduleView, {
+                      schedules: scheduleState.schedules,
+                      sources,
+                      runs: allRuns,
+                      autoRefresh,
+                      onAutoRefresh: setAutoRefresh,
+                      onAdd: () => {
+                        setScheduleEditing(null)
+                        setScheduleDialog(true)
+                      },
+                      onEdit: (schedule) => {
+                        setScheduleEditing(schedule)
+                        setScheduleDialog(true)
+                      },
+                      onGoSources: () => openTab('sources'),
+                      onToggle: toggleSchedule,
+                      onRunNow: runScheduleNow,
+                      onDelete: deleteSchedule,
+                      onOpenRun: openRun,
+                    })
+                    : viewKey === 'settings'
+                      ? h(SettingsView, {
+                        meta,
+                        changelog,
+                        store,
+                        tab: settingsTab,
+                        onTab: setSettingsTab,
+                        onLoadChangelog: loadChangelog,
+                        onLoadStore: loadStore,
+                        onTestStore: testStore,
+                        onSwitchStore: switchStore,
+                        onReloadStore: reloadStore,
+                      })
+                      : h(Sources, {
+                        sources,
+                        demos: meta?.demos ?? [],
+                        drivers: meta?.drivers ?? {},
+                        onAdd: () => {
+                          setEditing(null)
+                          setDialog('source')
+                        },
+                        onEdit: (source) => {
+                          setEditing(source)
+                          setDialog('source')
+                        },
+                        onRun: (id) => run(id),
+                        onTest: testSource,
+                        onDelete: deleteSource,
+                        testing,
+                        testResults,
+                      }))
 
       return h(
         'div',
@@ -4091,8 +4848,9 @@
                 className: `db-nav-item db-rail-setting ${view === 'settings' ? 'is-active' : ''}`,
                 title: '设置：关于我们 / 更新历史',
                 onClick: () => {
-                  setView('settings')
+                  openTab('settings')
                   if (settingsTab === 'changelog' && !changelog.versions.length) loadChangelog()
+                  if (settingsTab === 'store' && !store.status) loadStore()
                 },
               },
               h('span', { className: 'db-nav-icon' }, h(Icon, { name: 'gear', size: 14 })),
@@ -4107,14 +4865,8 @@
           { className: 'db-main' },
           h(
             'header',
-            { className: 'db-topbar' },
-            h(
-              'nav',
-              { className: 'db-crumb', 'aria-label': '面包屑' },
-              h('button', { type: 'button', className: 'db-crumb-link', onClick: () => setView('overview') }, '首页'),
-              h('i', { className: 'db-crumb-sep' }, '/'),
-              h('span', { className: 'db-crumb-current' }, viewLabel),
-            ),
+            { className: 'db-topbar db-topbar-tabs' },
+            h('div', { className: 'db-wtabs', role: 'tablist', 'aria-label': '页签' }, tabs.map(tabNode)),
           ),
 
           h(
@@ -4137,132 +4889,15 @@
                     }),
                   ),
                 )
-                : view === 'overview'
-                  ? result
-                    ? h(Overview, {
-                      result,
-                      runs: allRuns,
-                      onOpenFinding: openFinding,
-                      onNav: (next, patch) => {
-                        setView(next)
-                        if (patch) setFilters((current) => ({ ...current, ...patch }))
-                      },
-                      onExport: exportAs,
-                      onRun: () => run(),
-                      busy,
-                      onCopy: async (value) => showToast((await copyText(value)) ? '已复制' : '复制失败', 'ok'),
-                    })
-                    : h(
-                      Page,
-                      null,
-                      h(
-                        Card,
-                        null,
-                        h(Empty, {
-                          icon: 'shield',
-                          title: activeSource ? '这个数据源还没有巡检记录' : '先选一个数据源',
-                          desc: activeSource
-                            ? '跑一次只读巡检，几十秒就能拿到健康评分、风险清单和修复建议。'
-                            : '添加数据库连接，或先用演示实例看看效果。',
-                          children: [
-                            activeSource
-                              ? h('button', { key: 'run', type: 'button', className: 'db-btn db-btn-primary', onClick: () => run(), disabled: busy }, h(Icon, { name: 'play', size: 13 }), '立即巡检')
-                              : null,
-                            h('button', { key: 'sources', type: 'button', className: 'db-btn', onClick: () => setView('sources') }, h(Icon, { name: 'plus', size: 13 }), '管理数据源'),
-                            h('button', { key: 'demo', type: 'button', className: 'db-btn', onClick: () => run('demo-mysql', true) }, '跑一遍演示'),
-                          ],
-                        }),
-                      ),
-                    )
-                  : view === 'findings'
-                    ? result
-                      ? h(Findings, { findings, filters, onFilter: (patch) => setFilters((current) => ({ ...current, ...patch })), onOpen: openFinding })
-                      : h(Page, null, h(Card, null, h(Empty, { icon: 'list', title: '还没有可看的问题清单', desc: '先跑一次巡检。' })))
-                    : view === 'facts'
-                      ? result
-                        ? h(Facts, {
-                          result,
-                          expanded,
-                          onToggle: (key) => setExpanded((current) => ({ ...current, [key]: current[key] === false })),
-                        })
-                        : h(Page, null, h(Card, null, h(Empty, { icon: 'table', title: '还没有采集明细', desc: '先跑一次巡检。' })))
-                      : view === 'history'
-                        ? h(History, { runs: allRuns, trendRuns: scopedRuns.length ? scopedRuns : allRuns, onOpen: openRun, onDelete: deleteRun })
-                        : view === 'rules'
-                          ? h(RulesView, {
-                            type: ruleState.type,
-                            product: ruleState.product,
-                            families: meta?.families,
-                            rules: ruleState.rules,
-                            stats: ruleState.stats,
-                            loading: ruleState.loading,
-                            saving: ruleState.saving,
-                            onType: loadRules,
-                            onProduct: (product) => loadRules(ruleState.type, product),
-                            onToggle: (rule, enabled) => patchRule(rule, { enabled }),
-                            onSeverity: (rule, severity) => patchRule(rule, { severity }),
-                            onReset: resetRuleConfig,
-                          })
-                          : view === 'templates'
-                            ? h(TemplatesView, {
-                              templates: templateState.templates,
-                              variables: templateState.variables,
-                              presets: templateState.presets,
-                              preset: templateState.preset,
-                              format: templateState.format,
-                              loading: templateState.loading,
-                              saving: templateState.saving,
-                              onFormat: (format) => setTemplateState((current) => ({ ...current, format })),
-                              onPreset: selectPresetBody,
-                              onPreview: previewTemplatePreset,
-                              onSave: saveTemplateBody,
-                              onReset: resetTemplateBody,
-                            })
-                            : view === 'schedule'
-                              ? h(ScheduleView, {
-                                schedules: scheduleState.schedules,
-                                sources,
-                                runs: allRuns,
-                                onAdd: () => {
-                                  setScheduleEditing(null)
-                                  setScheduleDialog(true)
-                                },
-                                onEdit: (schedule) => {
-                                  setScheduleEditing(schedule)
-                                  setScheduleDialog(true)
-                                },
-                                onGoSources: () => setView('sources'),
-                                onToggle: toggleSchedule,
-                                onRunNow: runScheduleNow,
-                                onDelete: deleteSchedule,
-                                onOpenRun: openRun,
-                              })
-                              : view === 'settings'
-                                ? h(SettingsView, {
-                                  meta,
-                                  changelog,
-                                  tab: settingsTab,
-                                  onTab: setSettingsTab,
-                                  onLoadChangelog: loadChangelog,
-                                })
-                                : h(Sources, {
-                                  sources,
-                                  demos: meta?.demos ?? [],
-                                  drivers: meta?.drivers ?? {},
-                                  onAdd: () => {
-                                    setEditing(null)
-                                    setDialog('source')
-                                  },
-                                  onEdit: (source) => {
-                                    setEditing(source)
-                                    setDialog('source')
-                                  },
-                                  onRun: (id) => run(id),
-                                  onTest: testSource,
-                                  onDelete: deleteSource,
-                                  testing,
-                                  testResults,
-                                }),
+                : h(
+                  'div',
+                  { className: 'db-tabpanes' },
+                  tabs.map((tabKey) => h(
+                    'div',
+                    { className: `db-tabpane${tabKey === view ? ' is-active' : ''}`, key: tabKey },
+                    renderView(tabKey),
+                  )),
+                ),
           ),
         ),
 
@@ -4341,6 +4976,24 @@
             onClose: () => setReport(null),
             onDownload: () => saveBlob(report.html, report.filename, 'text/html;charset=utf-8'),
           })
+          : null,
+
+        tabMenu
+          ? h('div', { className: 'db-wtabmenu-backdrop', onClick: () => setTabMenu(null) })
+          : null,
+
+        tabMenu
+          ? h(
+            'div',
+            { className: 'db-wtabmenu', style: { left: tabMenu.x, top: tabMenu.y } },
+            h('button', { type: 'button', onClick: () => closeOtherTabs(tabMenu.key) }, '关闭其他'),
+            tabs.indexOf(tabMenu.key) < tabs.length - 1
+              ? h('button', { type: 'button', onClick: () => closeTabsToRight(tabMenu.key) }, '关闭右侧')
+              : null,
+            tabs.length > 1
+              ? h('button', { type: 'button', onClick: () => closeAllTabs() }, '关闭全部')
+              : null,
+          )
           : null,
 
         toast
@@ -4561,22 +5214,72 @@
   box-shadow: 0 1px 2px rgba(0, 0, 0, .03);
   z-index: 5;
 }
-.db-crumb { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; }
-.db-crumb-link {
-  border: 0;
+.db-topbar-tabs { padding: 0 12px; gap: 0; }
+.db-wtabs { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 4px; padding: 6px 0; overflow-x: auto; overflow-y: hidden; }
+.db-wtabs::-webkit-scrollbar { height: 6px; }
+.db-wtabs::-webkit-scrollbar-thumb { background: var(--db-line-strong); border-radius: 3px; }
+.db-wtabs::-webkit-scrollbar-track { background: transparent; }
+.db-wtab {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 200px;
+  height: 32px;
+  padding: 0 6px 0 10px;
+  border: 1px solid var(--db-line);
+  border-radius: var(--db-radius);
+  background: var(--db-subtle);
+  color: var(--db-text-2);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+  transition: background .15s ease, color .15s ease, border-color .15s ease;
+}
+.db-wtab:hover { background: var(--db-hover); color: var(--db-text); }
+.db-wtab.is-active { background: var(--db-brand-50); border-color: var(--db-brand-100); color: var(--db-brand-active); font-weight: 500; }
+.db-wtab-icon { display: inline-flex; flex: none; opacity: .85; }
+.db-wtab-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-wtab-close {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
   padding: 0;
-  background: none;
-  color: var(--db-text-3);
-  font: inherit;
+  margin-left: 2px;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  opacity: .5;
   cursor: pointer;
 }
-.db-crumb-link:hover { color: var(--db-brand); }
-.db-crumb-sep { color: var(--db-text-4); font-style: normal; }
-.db-crumb-current { color: var(--db-text); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.db-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 16px 24px 24px; }
-.db-body::-webkit-scrollbar { width: 8px; height: 8px; }
-.db-body::-webkit-scrollbar-thumb { background: var(--db-line-strong); border-radius: 4px; }
-.db-body::-webkit-scrollbar-track { background: transparent; }
+.db-wtab-close:hover { background: rgba(0, 0, 0, .1); opacity: 1; }
+.db-wtabmenu-backdrop { position: fixed; inset: 0; z-index: 40; }
+.db-wtabmenu {
+  position: fixed;
+  z-index: 41;
+  min-width: 132px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  background: var(--db-surface);
+  border: 1px solid var(--db-line);
+  border-radius: var(--db-radius);
+  box-shadow: var(--db-shadow-float);
+}
+.db-wtabmenu button { border: 0; background: none; text-align: left; font: inherit; font-size: 13px; color: var(--db-text-2); padding: 6px 10px; border-radius: var(--db-radius); cursor: pointer; }
+.db-wtabmenu button:hover { background: var(--db-hover); color: var(--db-text); }
+.db-body { flex: 1 1 auto; min-height: 0; position: relative; overflow: hidden; }
+.db-body > .db-booting, .db-body > .db-page { height: 100%; overflow-y: auto; padding: 16px 24px 24px; }
+.db-tabpanes { position: absolute; inset: 0; }
+.db-tabpane { position: absolute; inset: 0; overflow-y: auto; padding: 16px 24px 24px; visibility: hidden; pointer-events: none; }
+.db-tabpane.is-active { visibility: visible; pointer-events: auto; z-index: 1; }
+.db-tabpane::-webkit-scrollbar { width: 8px; height: 8px; }
+.db-tabpane::-webkit-scrollbar-thumb { background: var(--db-line-strong); border-radius: 4px; }
+.db-tabpane::-webkit-scrollbar-track { background: transparent; }
 .db-page { display: flex; flex-direction: column; gap: 16px; min-width: 0; width: 100%; }
 .db-booting { display: flex; align-items: center; justify-content: center; gap: 10px; min-height: 220px; color: var(--db-text-3); font-size: 13px; }
 
@@ -4811,6 +5514,10 @@
 .db-toolbar-right { display: flex; align-items: center; gap: 8px; flex: none; }
 .db-toolbar-title { font-size: 13px; font-weight: 500; color: var(--db-text); }
 .db-toolbar-count { font-size: 12px; color: var(--db-text-3); white-space: nowrap; }
+.db-toolbar-tools { display: flex; align-items: center; gap: 14px; }
+.db-sched-autorefresh { display: inline-flex; align-items: center; gap: 6px; }
+.db-sched-autorefresh-label { font-size: 12px; color: var(--db-text-2); white-space: nowrap; cursor: pointer; user-select: none; }
+.db-sched-autorefresh-label:hover { color: var(--db-brand); }
 .db-tabs { display: flex; align-items: stretch; gap: 24px; height: 43px; overflow-x: auto; scrollbar-width: none; }
 .db-tabs::-webkit-scrollbar { display: none; }
 .db-tab {
@@ -5090,6 +5797,15 @@
 .db-type-none { padding: 0 8px; color: var(--db-text-4); }
 .db-icon { display: inline-flex; width: 16px; height: 16px; flex: none; }
 .db-icon svg { width: 16px; height: 16px; display: block; border-radius: 3px; }
+
+/* ---------- 数据源信息标头 ---------- */
+.db-srchead { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; padding: 12px 16px; border: 1px solid var(--db-line); border-radius: var(--db-radius); background: var(--db-surface); }
+.db-srchead-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.db-srchead-name { font-size: 15px; font-weight: 500; color: var(--db-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.db-srchead-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 18px; margin-left: auto; font-size: 12px; }
+.db-srchead-item { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; color: var(--db-text-2); }
+.db-srchead-item em { font-style: normal; color: var(--db-text-3); }
+.db-srchead-item b { font-weight: 400; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ---------- 数据源页 ---------- */
 .db-demo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(232px, 1fr)); gap: 12px; }
@@ -5393,6 +6109,42 @@
 .db-change-line.is-bullet { position: relative; padding-left: 12px; }
 .db-change-line.is-bullet::before { content: ''; position: absolute; left: 2px; top: .8em; width: 4px; height: 4px; border-radius: 50%; background: var(--db-text-4); }
 
+/* ---------- 设置·存储 ---------- */
+.db-store { display: flex; flex-direction: column; gap: 14px; }
+.db-store-current { padding: 14px 16px; background: var(--db-surface); border: 1px solid var(--db-line); border-radius: var(--db-radius); }
+.db-store-current-head { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--db-text); }
+.db-store-current-head svg { color: var(--db-brand); }
+.db-store-current-head b { font-weight: 500; }
+.db-store-current-head .db-tag { margin-left: auto; }
+.db-store-current-body { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 10px; }
+.db-store-driver { font-size: 13px; font-weight: 600; color: var(--db-text); }
+.db-store-loc { padding: 2px 8px; border: 1px solid var(--db-split); border-radius: var(--db-radius); background: var(--db-subtle); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11px; color: var(--db-text-2); word-break: break-all; }
+.db-store-pw { font-size: 11px; color: var(--db-text-4); }
+.db-store-secrets { display: flex; flex-direction: column; gap: 6px; margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--db-split); }
+.db-store-secret-row { display: flex; align-items: baseline; gap: 8px; font-size: 12px; line-height: 1.6; }
+.db-store-secret-label { flex: none; width: 60px; color: var(--db-text-3); }
+.db-store-secret-value { color: var(--db-text-2); word-break: break-all; }
+.db-store-secret-value.is-ok { color: var(--db-tone-ok); }
+.db-store-secret-value.is-warn { color: var(--db-tone-medium); }
+.db-store-warn { display: flex; gap: 8px; padding: 10px 12px; border: 1px solid var(--db-warn); border-radius: var(--db-radius); background: var(--db-warn-bg); color: var(--db-tone-medium); font-size: 12px; line-height: 1.7; }
+.db-store-warn svg { flex: none; margin-top: 3px; }
+.db-store-warn ul { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 2px; }
+.db-store-choose { padding: 16px; background: var(--db-surface); border: 1px solid var(--db-line); border-radius: var(--db-radius); display: flex; flex-direction: column; gap: 12px; }
+.db-store-choose h3 { margin: 0; font-size: 13px; font-weight: 500; }
+.db-store-options { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+.db-store-opt { position: relative; display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid var(--db-line); border-radius: var(--db-radius); background: var(--db-surface); cursor: pointer; transition: border-color .15s ease; }
+.db-store-opt:hover { border-color: var(--db-brand); }
+.db-store-opt.is-active { border-color: var(--db-brand); background: var(--db-brand-50); }
+.db-store-opt.is-off { opacity: .55; cursor: not-allowed; }
+.db-store-opt input { position: absolute; opacity: 0; pointer-events: none; }
+.db-store-opt-name { font-size: 13px; font-weight: 500; color: var(--db-text); }
+.db-store-opt-note { font-size: 11px; color: var(--db-text-3); }
+.db-store-form { display: flex; flex-direction: column; gap: 10px; }
+.db-store-actions { display: flex; align-items: center; gap: 8px; }
+.db-store-restart { display: flex; gap: 8px; padding: 10px 12px; border: 1px solid var(--db-brand-100); border-radius: var(--db-radius); background: var(--db-brand-50); color: var(--db-brand-active); font-size: 12px; line-height: 1.7; }
+.db-store-restart svg { flex: none; margin-top: 3px; }
+.db-store-loading { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 24px 16px; background: var(--db-surface); border: 1px solid var(--db-line); border-radius: var(--db-radius); color: var(--db-text-3); font-size: 12px; }
+
 /* ---------- 提示 ---------- */
 .db-toast {
   position: absolute;
@@ -5479,7 +6231,7 @@
     return {
       inject: ['slots', 'layout'],
       /** 仅自检用：渲染脚本直接渲染这些组件 */
-      __components: { Panel, Overview, Findings, Drawer, Facts, History, Sources, SourceDialog, RulesView, TemplatesView, TemplatePreviewDialog, ScheduleView, ScheduleDialog, JobDialog, ReportDialog, SettingsView, ChangelogTimeline, ScoreRing, SidebarIcon },
+      __components: { Panel, Overview, Findings, Drawer, Facts, History, Sources, SourceDialog, RulesView, TemplatesView, TemplatePreviewDialog, ScheduleView, ScheduleDialog, JobDialog, ReportDialog, SettingsView, StorePanel, ChangelogTimeline, ScoreRing, SidebarIcon },
       /** 仅预览脚本用：单文件 HTML 里需要同一份样式 */
       __css: CSS,
       apply(ctx) {

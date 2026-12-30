@@ -1,0 +1,23 @@
+# 用 kustomize 一键部署：kubectl apply -k deploy/kubernetes
+# （或 kubectl -n dsh-dbcheck apply -k deploy/kubernetes；本文件已把所有资源放进 dsh-dbcheck 命名空间）
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: dsh-dbcheck
+
+resources:
+  - namespace.yaml
+  - configmap.yaml
+  - pvc.yaml
+  - deployment.yaml
+  - service.yaml
+  # 可选：先按 secret.example.yaml 说明填好真实值，再取消注释
+  # - secret.example.yaml
+  # 可选：对外暴露（务必先加网关鉴权与 TLS，见 ingress.yaml 顶部提醒）
+  # - ingress.yaml
+
+# 统一改镜像仓库地址与标签（把 newName 换成你的仓库，如 registry.example.com/dsh-dbcheck）
+images:
+  - name: dsh-dbcheck
+    newName: dsh-dbcheck
+    newTag: "0.3.0"

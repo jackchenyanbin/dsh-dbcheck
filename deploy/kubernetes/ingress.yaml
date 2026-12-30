@@ -1,0 +1,33 @@
+# 可选 Ingress：把面板暴露到集群外。默认不启用，需要时把本文件加进 kustomization.yaml 的 resources。
+#
+# ⚠️ 安全提醒：独立运行模式的面板本身没有内置登录鉴权（在 DSH 宿主里由宿主统一鉴权）。
+#    对公网暴露前，务必在 Ingress / 网关层加上认证（basic-auth、OAuth2-proxy、内网限制等），
+#    并启用 TLS，否则任何人都能查看巡检数据与数据源连接信息（密码字段接口层已剥离，但仍属敏感）。
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: dsh-dbcheck
+  labels:
+    app.kubernetes.io/name: dsh-dbcheck
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "8m"
+    # 示例：basic-auth（先 htpasswd 生成 Secret，再打开下面两行）
+    # nginx.ingress.kubernetes.io/auth-type: basic
+    # nginx.ingress.kubernetes.io/auth-secret: dsh-dbcheck-basic-auth
+spec:
+  ingressClassName: nginx
+  rules:
+    - host: dbcheck.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: dsh-dbcheck
+                port:
+                  number: 8080
+  # tls:
+  #   - hosts:
+  #       - dbcheck.example.com
+  #     secretName: dsh-dbcheck-tls

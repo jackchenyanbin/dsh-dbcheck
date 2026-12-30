@@ -5,7 +5,7 @@ DeepSeek Harness 插件版数据库巡检：在 DSH 侧栏点开，连上数据�
 围绕「连库 → 采集 → 规则判定 → 评分 → 报告」这条链路设计：问题对象（风险项 / 等级 / 现象 / 优先级 / 修复 SQL）、五维模型、健康分与等级、向导式新建巡检、历史对比都在里面；界面是「200px 左栏导航 + 只放面包屑的顶栏 + 指标卡 / 查询卡 / 表格」的中后台结构，配色按宿主明暗自动切换。
 
 ```powershell
-dsh plugin add github:souvc/dsh-dbcheck#v0.2.4
+dsh plugin add github:souvc/dsh-dbcheck#v0.3.0
 ```
 
 Compatible with: dsh 0.2.x（Web GUI）。无需编译源码，装完刷新页面即可。
@@ -125,7 +125,7 @@ Compatible with: dsh 0.2.x（Web GUI）。无需编译源码，装完刷新页�
 
 ```powershell
 # 锁版本（推荐）
-dsh plugin add github:souvc/dsh-dbcheck#v0.2.4
+dsh plugin add github:souvc/dsh-dbcheck#v0.3.0
 
 # 或跟随 main 最新提交
 dsh plugin add github:souvc/dsh-dbcheck#main
@@ -162,7 +162,7 @@ plugin_manager install_bundle target="你克隆下来的目录/dsh-dbcheck"
 再 `add` 一次新 tag 即可，**不用先卸载**（原地替换，profile 里的依赖规格会一起改掉）：
 
 ```powershell
-dsh plugin add github:souvc/dsh-dbcheck#v0.2.4
+dsh plugin add github:souvc/dsh-dbcheck#v0.3.0
 ```
 
 每个版本的改动见 [CHANGELOG.md](CHANGELOG.md) 与 [Tags](https://github.com/souvc/dsh-dbcheck/tags)。装完刷新页面（`Ctrl+R`），不用重启 DSH；想退回旧版就再 `add` 一次旧 tag。
@@ -178,7 +178,7 @@ plugin_manager remove_bundle target="dsh-dbcheck"
 ### 依赖说明
 
 - 已随插件安装：`mysql2`、`pg`、`oracledb`、`mssql`、`mongodb`、`dmdb`。
-- SQLite 走 Node 内置 `node:sqlite`；ClickHouse 走原生 `fetch`；Redis / Redis Cluster 走 `node:net` 自写 RESP，零第三方依赖。
+- SQLite 巡检与默认存储后端都走 Node 内置 `node:sqlite`（需 Node 22.5+）；MySQL / PostgreSQL 存储后端复用已声明的 `mysql2` / `pg`；ClickHouse 走原生 `fetch`；Redis / Redis Cluster 走 `node:net` 自写 RESP，零额外第三方依赖。
 - Db2 走可选驱动 `ibm_db`，还需要 IBM Data Server CLI Driver；没装时类型仍会出现在列表里，但测试连接会明确提示缺驱动，不影响其它数据库。
 - Word 导出不依赖第三方库；PDF 调用本机 Edge / Chrome 无头打印（找不到时请安装其一，或设置 `DSH_DBCHECK_CHROME` 指向浏览器可执行文件）。
 
@@ -202,7 +202,7 @@ plugin_manager remove_bundle target="dsh-dbcheck"
 - 执行方式：调度器每 20 秒检查一次，到点在后台跑巡检（和手动巡检同一套采集与规则），最多同时跑 2 个计划；结果默认写入历史并标「定时」，也可以关掉「结果写入历史」只更新计划的最近状态。
 - 关闭期间错过的任务默认**跳过**并把下次时间推到未来；勾选「启动后补跑一次」后，错过的那次会在 Harness 启动后补做。
 - 计划页展示每个计划的启停开关、频率、最近一次结果（评分或失败原因）、下次执行倒计时；「立即执行」会弹出和手动巡检一样的进度层。
-- 计划保存在 `state.json` 的 `schedules` 字段；删除数据源会一并删除绑定它的计划，历史记录保留。
+- 计划保存在存储后端的 `schedules` 表；删除数据源会一并删除绑定它的计划，历史记录保留。
 
 ### 报告模板
 
@@ -220,14 +220,59 @@ plugin_manager remove_bundle target="dsh-dbcheck"
 - 可用变量：`{{title}}`、`{{name}}`、`{{host}}`、`{{typeLabel}}`、`{{version}}`、`{{time}}`、`{{duration}}`、`{{score}}`、`{{grade}}`、`{{summary}}`、`{{counts}}`、`{{content}}`、`{{footer}}`、`{{accent}}`。
 - `{{content}}` 是统一正文（结论、维度、风险清单、采集明细），模板必须保留它；HTML 模板里的变量会自动转义，实例名带特殊字符也不会破坏页面。
 - HTML 模板是完整网页并带 A4 打印规则，PDF 直接复用；Word 模板用 Markdown 语法书写，导出时转成 `.docx` 的标题、列表、表格与代码块。
-- 当前套件保存在 `state.json` 的 `templatePreset`，单格式覆盖保存在 `templates`；都只影响本机，随数据目录一起备份。
+- 当前套件保存在存储后端的 `settings` 表（键 `templatePreset`），单格式覆盖保存在 `templates` 表；都只影响当前存储后端。
 
 ### 只读边界
 
 - 巡检 SQL 只有 `SELECT` / `SHOW` / `PRAGMA`，不建表、不写数据、不改参数。
 - 每条建议附带的 `fixSql` 仅作展示和复制，插件**不会执行**，改配置由你决定。
-- 连接密码只落在本机数据目录（`~/.dsh/dsh-dbcheck/state.json`，文件权限 0600），接口返回给浏览器前会剥掉密码字段。
-- 数据目录可用环境变量 `DSH_DBCHECK_DIR` 覆盖；每日首次写入会留一份备份，最多保留 5 份。
+- 连接密码只落在存储后端（SQLite 默认库文件 `~/.dsh/dsh-dbcheck/state.db`），接口返回给浏览器前会剥掉密码字段。
+- 存储后端与数据目录用环境变量配置（见下文「存储后端」）；历史记录不再有条数上限。
+
+### 存储后端
+
+巡检数据（数据源、巡检历史、规则覆盖、报告模板、定时计划）默认存在本机 SQLite，也可切换到 MySQL / PostgreSQL，便于多实例共享或按条件做 SQL 分析。后端由环境变量在**启动前**决定（模块加载时读取，需在 import 之前设好）：
+
+| 环境变量 | 说明 |
+| --- | --- |
+| `DSH_DBCHECK_STORE` | `sqlite`（默认）/ `mysql` / `postgres` |
+| `DSH_DBCHECK_DIR` | SQLite 库文件目录，库文件为 `<目录>/state.db`（默认 `~/.dsh/dsh-dbcheck`） |
+| `DSH_DBCHECK_MYSQL_URL` | 如 `mysql://user:pass@host:port/database`；或用下面的离散变量 |
+| `DSH_DBCHECK_MYSQL_HOST/PORT/USER/PASSWORD/DATABASE` | MySQL 离散连接参数（URL 优先） |
+| `DSH_DBCHECK_PG_URL` | 如 `postgres://user:pass@host:port/database`；或用下面的离散变量 |
+| `DSH_DBCHECK_PG_HOST/PORT/USER/PASSWORD/DATABASE` | PostgreSQL 离散连接参数（URL 优先） |
+
+- 首次使用会自动建库（MySQL / PG 目标库不存在时创建）、建表与索引；连接信息只走环境变量，不落库。
+- SQLite 后端依赖 Node 内置 `node:sqlite`（需 Node 22.5+）；缺失时明确报错，可改用 MySQL / PG。
+- 写入统一走行级 upsert / 局部 update，并发安全；历史记录不再有条数上限（原 `state.json` 的全局 40 条、单源 20 条裁剪已移除），只保留单条日志与风险项字段的长度护栏。
+- 旧的 `~/.dsh/dsh-dbcheck/state.json` **不会自动迁移**，切换后从全新库开始。
+
+## 部署
+
+本项目本体是 DSH 插件（`index.js` 只注册 `/dbcheck/api/*` 路由，面板由宿主 webview 加载）。仓库同时提供 `scripts/dev-server.mjs`，用一个最小 Cordis ctx 复用**真实后端路由**并在浏览器侧装配 React 19 加载 `client.js`，使面板能脱离宿主作为独立 Web 服务运行——**本地、Linux 物理机、Docker、Kubernetes 几种方式共用这一个入口**，行为与插件内一致。完整步骤见 [`docs/DEPLOY.md`](docs/DEPLOY.md)。
+
+- 页面地址 `http://<host>:<port>/`；健康检查 `GET /dbcheck/api/meta`（返回 200 即就绪，适合做容器 / K8s 探针）。
+- 浏览器标签页图标（favicon）由服务器同源提供根目录 `icon.svg`（`<link rel="icon" href="/icon.svg">`），不依赖任何外部图片。
+
+```bash
+# 本地（默认 127.0.0.1:5173，状态隔离在 .devserver/state）
+npm install && npm run dev          # 生产式启动用 npm run start，监听地址/端口由 HOST/PORT 决定
+
+# Linux 物理机（systemd 常驻服务，清单在 deploy/systemd/；完整步骤见 docs/DEPLOY.md 第 2 节）
+sudo npm ci && sudo npm run build   # 代码放 /opt/dsh-dbcheck，状态目录 /var/lib/dsh-dbcheck
+sudo cp deploy/systemd/dsh-dbcheck.service /etc/systemd/system/   # 配好 /etc/dsh-dbcheck/dsh-dbcheck.env
+sudo systemctl enable --now dsh-dbcheck                            # 对外可再套 deploy/nginx 反代 + TLS + basic-auth
+
+# Docker（SQLite + 数据卷，默认映射 8080；清单在 deploy/docker/，命令从仓库根执行）
+docker build -f deploy/docker/Dockerfile -t dsh-dbcheck:0.3.0 .
+docker compose -f deploy/docker/docker-compose.yml up -d --build   # 或 docker run -d -p 8080:8080 -v dsh-dbcheck-data:/data dsh-dbcheck:0.3.0
+
+# Kubernetes（kustomize 一键部署，清单在 deploy/kubernetes/）
+docker build -f deploy/docker/Dockerfile -t registry.example.com/dsh-dbcheck:0.3.0 . && docker push registry.example.com/dsh-dbcheck:0.3.0
+kubectl apply -k deploy/kubernetes  # 单副本 + Recreate + RWO PVC；对外暴露务必先在网关加鉴权与 TLS
+```
+
+> 独立运行模式的面板**没有内置登录鉴权**（在 DSH 宿主里由宿主统一鉴权），对公网暴露前必须在 Ingress / 网关层加认证并启用 TLS——Linux 物理机可用 `deploy/nginx/dsh-dbcheck.conf`（Nginx + TLS + basic-auth）反代到只监听 `127.0.0.1` 的后端。K8s 清单固定 `replicas: 1`：调度器在每个进程内独立 tick，多副本会重复触发同一计划，且 SQLite 状态库无法被多 Pod 共享（确需扩容请改用外部 MySQL / PostgreSQL 存储后端）。
 
 ## 支持范围
 
@@ -305,7 +350,7 @@ plugin_manager remove_bundle target="dsh-dbcheck"
 
 ```bash
 npm run build       # 由 client/ui.js + client/icons.js 生成 client.js 浏览器半片
-npm test            # 构建校验 + 引擎 smoke + 采集 smoke（假 ClickHouse/Redis 服务）+ 路由 smoke
+npm test            # 构建校验 + 引擎 smoke + 采集 smoke（假 ClickHouse/Redis 服务）+ 存储 smoke + 路由 smoke
 npm run render      # jsdom 挂载面板做渲染自检
 npm run preview     # 生成 .preview/*.html 并用 Chrome 截图
 ```
@@ -325,11 +370,17 @@ lib/collect/*.js      10 套协议的只读采集（mysql / postgres / sqlite / 
 lib/rules/*.js        161 条规则
 lib/sections.js       各库采集明细章节
 lib/engine.js         评分、维度、报告（Markdown / HTML）
-lib/store.js          本机数据目录与原子写
+lib/store.js          存储门面（async），委托到可切换后端
+lib/store/            存储后端：config（env）/ schema（DDL）/ backends（sqlite / mysql / postgres）
 lib/schedule.js       定时计划：存储、下次时间计算、调度 ticker
 lib/demo.js           二十三套演示数据
-scripts/              build / smoke / collect-smoke / route-smoke / render-smoke / preview
+scripts/              build / smoke / collect-smoke / store-smoke / route-smoke / render-smoke / preview / dev-server（独立运行入口）
+deploy/docker/        Dockerfile（node:22 镜像，非 root，内置健康检查）+ docker-compose.yml（SQLite 默认 + MySQL profile）
+deploy/systemd/       Linux 物理机常驻服务：dsh-dbcheck.service + dsh-dbcheck.env.example
+deploy/nginx/         反向代理 + TLS + basic-auth 示例（对外暴露鉴权）
+deploy/kubernetes/    K8s 清单（namespace / configmap / pvc / deployment / service / secret.example / ingress / kustomization）
 docs/DESIGN.md        架构、接口、规则清单
+docs/DEPLOY.md        本地 / Linux 物理机 / Docker / Kubernetes 部署指南
 ```
 
 ## 已知限制

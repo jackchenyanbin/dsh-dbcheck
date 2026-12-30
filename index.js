@@ -37,11 +37,11 @@ import { runInspection } from './lib/engine.js'
 import { PRESET_MAP, TEMPLATE_VARIABLES, reportDocx, reportHtml, reportMarkdown } from './lib/report.js'
 import { htmlToPdf } from './lib/pdf.js'
 import { currentPreset, presetList, resetTemplate, saveTemplate, selectPreset, templateFor, templateList } from './lib/templateconfig.js'
-import { listSchedules, markScheduleRun, removeSchedule, startScheduler, upsertSchedule } from './lib/schedule.js'
+import { listSchedules, markScheduleRun, removeSchedule, runningScheduleCount, startScheduler, upsertSchedule } from './lib/schedule.js'
 import { DEMO_SOURCES, demoContext } from './lib/demo.js'
 import { collectOf, engineList, familyOf, ruleGroups, testOf } from './lib/collect/registry.js'
-import { addFailedRun, addRun, dataDir, getRun, getSource, listRuns, listSources, readState, removeRun, removeSource, stateSize, upsertSource } from './lib/store.js'
-import { createJob, failJob, finishJob, getJob, pushLog, snapshot, stepJob } from './lib/jobs.js'
+import { addFailedRun, addRun, candidateConfig, dataDir, findSource, getRun, getSource, initStore, listRuns, listSources, liveConfig, reloadStoreBackend, removeRun, removeSource, secretsStatus, stateSize, storeStatus, switchStoreBackend, testStoreBackend, upsertSource } from './lib/store.js'
+import { createJob, failJob, finishJob, getJob, pushLog, runningJobCount, snapshot, stepJob } from './lib/jobs.js'
 import { withProgress } from './lib/progress.js'
 import { ruleConfigFor, ruleList, ruleStats, resetRules, setRuleOverride, SEVERITIES } from './lib/ruleconfig.js'
 
@@ -200,6 +200,49 @@ function drivers() {
 }
 
 /**
+ * 组装切换 / 测试用的候选存储配置：密码留空且目标后端与当前一致时沿用现网密码
+ * @param {object} body 请求体
+ * @returns {object} 候选配置
+ */
+function storeCandidate(body) {
+  const driver = String(body?.driver ?? '').trim().toLowerCase()
+  const current = liveConfig()
+  const sameDriver = driver === current.driver
+  const secret = current.driver === 'mysql' ? current.mysql?.password : current.driver === 'postgres' ? current.pg?.password : ''
+  const password = typeof body?.password === 'string' && body.password.length > 0
+    ? body.password
+    : (sameDriver ? secret : '')
+
+  return candidateConfig(driver, {
+    host: body?.host,
+    port: body?.port,
+    user: body?.user,
+    database: body?.database,
+    password,
+  })
+}
+
+/**
+ * 切换存储前的运行中警告（已初始化 / 巡检任务 / 定时任务）
+ * @returns {Array<string>} 警告文案
+ */
+function storeWarnings() {
+  const warnings = []
+
+  if (storeStatus().initialized) warnings.push('当前存储后端已初始化并正在使用中，切换会立即改变后续读写的目标库')
+
+  const jobs = runningJobCount()
+
+  if (jobs > 0) warnings.push(`有 ${jobs} 个巡检任务正在运行，切换可能导致其写入失败或落到新后端`)
+
+  const schedules = runningScheduleCount()
+
+  if (schedules > 0) warnings.push(`有 ${schedules} 个定时任务正在执行，切换可能影响其结果落库`)
+
+  return warnings
+}
+
+/**
  * 给一次运行套超时
  * @param {Promise<object>} task 任务
  * @param {number} ms 超时
@@ -221,9 +264,9 @@ function withTimeout(task, ms) {
  * @param {object} body 请求体
  * @returns {object} 数据源
  */
-function resolveSource(body) {
+async function resolveSource(body) {
   if (body.id) {
-    const stored = getSource(body.id)
+    const stored = await getSource(body.id)
 
     if (!stored) throw new Error('数据源不存在')
 
@@ -286,7 +329,7 @@ async function runOne(source, persist = true, job = null, extra = null) {
     ctx,
     source,
     startedAt,
-    rules: ruleConfigFor(type),
+    rules: await ruleConfigFor(type),
     onStep: (label) => {
       step(label)
       log('info', label)
@@ -299,7 +342,7 @@ async function runOne(source, persist = true, job = null, extra = null) {
 
   if (extra) Object.assign(result, extra)
 
-  const saved = persist ? addRun(result) : result
+  const saved = persist ? await addRun(result) : result
 
   log('success', '巡检记录已保存', persist ? '可在「巡检历史」里回看' : '演示结果不写入历史')
 
@@ -324,7 +367,7 @@ async function executeJob(job, source, persist, extra = null) {
 
     if (persist && source.id) {
       try {
-        addFailedRun({
+        await addFailedRun({
           id: job.id,
           sourceId: source.id,
           name: source.name,
@@ -350,12 +393,12 @@ async function executeJob(job, source, persist, extra = null) {
  * @returns {Promise<void>} 完成
  */
 async function runScheduled(schedule) {
-  const source = getSource(schedule.sourceId)
+  const source = await getSource(schedule.sourceId)
   const extra = { trigger: 'schedule', scheduleId: schedule.id }
   const begin = Date.now()
 
   if (!source) {
-    markScheduleRun(schedule.id, { status: 'failed', error: '数据源不存在，可能已被删除' })
+    await markScheduleRun(schedule.id, { status: 'failed', error: '数据源不存在，可能已被删除' })
     return
   }
 
@@ -373,7 +416,7 @@ async function runScheduled(schedule) {
     error: failed ? job.error : undefined,
   }
 
-  markScheduleRun(schedule.id, outcome)
+  await markScheduleRun(schedule.id, outcome)
   ctx_logger?.(`[dbcheck] 定时巡检「${schedule.name}」${failed ? '失败' : `完成 ${outcome.score} 分`}，耗时 ${Date.now() - begin} ms`)
 }
 
@@ -412,6 +455,98 @@ async function route(ctx, req, res, url, rest) {
     return
   }
 
+  if (rest === '/api/store') {
+    if (method !== 'GET') {
+      sendJson(res, 405, { error: '只支持 GET' })
+      return
+    }
+
+    const available = drivers()
+
+    sendJson(res, 200, {
+      store: storeStatus(),
+      available: { sqlite: available.sqlite, mysql: available.mysql, postgres: available.pg },
+      warnings: storeWarnings(),
+      secrets: await secretsStatus(),
+    })
+    return
+  }
+
+  if (rest === '/api/store/test') {
+    if (method !== 'POST') {
+      sendJson(res, 405, { error: '只支持 POST' })
+      return
+    }
+
+    const body = await readJson(req)
+
+    try {
+      await withTimeout(testStoreBackend(storeCandidate(body)), 20_000)
+      sendJson(res, 200, { ok: true })
+    } catch (error) {
+      // 测试失败不是路由异常，把原因原样返回供界面展示
+      sendJson(res, 200, { ok: false, error: String(error?.message ?? error) })
+    }
+
+    return
+  }
+
+  if (rest === '/api/store/switch') {
+    if (method !== 'POST') {
+      sendJson(res, 405, { error: '只支持 POST' })
+      return
+    }
+
+    const body = await readJson(req)
+    const warnings = storeWarnings()
+
+    // 存在运行中风险时必须显式确认后再继续
+    if (warnings.length && !body.confirm) {
+      sendJson(res, 200, { needConfirm: true, warnings })
+      return
+    }
+
+    try {
+      const result = await switchStoreBackend(storeCandidate(body))
+
+      ctx_logger?.(`[dbcheck] 存储后端已切换为 ${result.driver} · ${result.location}`)
+      sendJson(res, 200, { ok: true, store: storeStatus(), needsRestart: result.needsRestart })
+    } catch (error) {
+      // 切换失败：switchStoreBackend 已自动回退，原后端保持可用，仅回报原因
+      sendJson(res, 200, { ok: false, error: String(error?.message ?? error), store: storeStatus() })
+    }
+
+    return
+  }
+
+  if (rest === '/api/store/reload') {
+    if (method !== 'POST') {
+      sendJson(res, 405, { error: '只支持 POST' })
+      return
+    }
+
+    const body = await readJson(req)
+    const warnings = storeWarnings()
+
+    // 与切换同类：重载会立即改变后续读写的目标库，存在运行中风险时需显式确认
+    if (warnings.length && !body.confirm) {
+      sendJson(res, 200, { needConfirm: true, warnings })
+      return
+    }
+
+    try {
+      const result = await reloadStoreBackend()
+
+      ctx_logger?.(`[dbcheck] 存储后端已按最新配置重载为 ${result.driver} · ${result.location}`)
+      sendJson(res, 200, { ok: true, store: storeStatus(), changed: result.changed, needsRestart: result.needsRestart })
+    } catch (error) {
+      // 重载失败：reloadStoreBackend 已自动回退，原后端保持可用，仅回报原因
+      sendJson(res, 200, { ok: false, error: String(error?.message ?? error), store: storeStatus() })
+    }
+
+    return
+  }
+
   if (rest === '/api/changelog') {
     sendJson(res, 200, { versions: changelog })
     return
@@ -437,8 +572,8 @@ async function route(ctx, req, res, url, rest) {
       const type = url.searchParams.get('type') ?? undefined
 
       sendJson(res, 200, {
-        rules: ruleList(type ?? undefined),
-        stats: ruleStats(type ?? undefined),
+        rules: await ruleList(type ?? undefined),
+        stats: await ruleStats(type ?? undefined),
         severities: SEVERITIES,
       })
       return
@@ -448,16 +583,16 @@ async function route(ctx, req, res, url, rest) {
       const body = await readJson(req)
 
       if (body.reset) {
-        resetRules()
-        sendJson(res, 200, { ok: true, rules: ruleList(body.type ?? undefined), stats: ruleStats(body.type ?? undefined) })
+        await resetRules()
+        sendJson(res, 200, { ok: true, rules: await ruleList(body.type ?? undefined), stats: await ruleStats(body.type ?? undefined) })
         return
       }
 
       if (!body.id) throw new Error('缺少规则 ID')
 
-      const rule = setRuleOverride(body.id, { enabled: body.enabled, severity: body.severity })
+      const rule = await setRuleOverride(body.id, { enabled: body.enabled, severity: body.severity })
 
-      sendJson(res, 200, { rule, stats: ruleStats(body.type ?? undefined) })
+      sendJson(res, 200, { rule, stats: await ruleStats(body.type ?? undefined) })
       return
     }
 
@@ -467,13 +602,13 @@ async function route(ctx, req, res, url, rest) {
 
   if (rest === '/api/sources') {
     if (method === 'GET') {
-      sendJson(res, 200, { sources: listSources() })
+      sendJson(res, 200, { sources: await listSources() })
       return
     }
 
     if (method === 'POST') {
       const body = await readJson(req)
-      const saved = upsertSource(body, uid('src_'))
+      const saved = await upsertSource(body, uid('src_'))
 
       sendJson(res, 200, { source: saved })
       return
@@ -481,7 +616,7 @@ async function route(ctx, req, res, url, rest) {
 
     if (method === 'DELETE') {
       const id = url.searchParams.get('id') ?? ''
-      const removed = removeSource(id)
+      const removed = await removeSource(id)
 
       sendJson(res, removed ? 200 : 404, removed ? { ok: true } : { error: '数据源不存在' })
       return
@@ -498,7 +633,7 @@ async function route(ctx, req, res, url, rest) {
     }
 
     const body = await readJson(req)
-    const source = resolveSource(body)
+    const source = await resolveSource(body)
     const type = source.type ?? 'mysql'
     const result = await withTimeout(testOf(type)(source), 20_000)
 
@@ -522,7 +657,7 @@ async function route(ctx, req, res, url, rest) {
       source = { ...source, demo: true }
     } else {
       if (!body.sourceId) throw new Error('缺少 sourceId')
-      source = getSource(body.sourceId)
+      source = await getSource(body.sourceId)
 
       if (!source) throw new Error('数据源不存在，可能已被删除')
     }
@@ -564,7 +699,7 @@ async function route(ctx, req, res, url, rest) {
   }
 
   if (rest === '/api/runs' && method === 'GET') {
-    sendJson(res, 200, { runs: listRuns(url.searchParams.get('sourceId') ?? undefined) })
+    sendJson(res, 200, { runs: await listRuns(url.searchParams.get('sourceId') ?? undefined) })
     return
   }
 
@@ -572,14 +707,14 @@ async function route(ctx, req, res, url, rest) {
     const id = decodeURIComponent(rest.slice('/api/runs/'.length))
 
     if (method === 'GET') {
-      const run = getRun(id)
+      const run = await getRun(id)
 
       sendJson(res, run ? 200 : 404, run ? { result: run } : { error: '记录不存在' })
       return
     }
 
     if (method === 'DELETE') {
-      const removed = removeRun(id)
+      const removed = await removeRun(id)
 
       sendJson(res, removed ? 200 : 404, removed ? { ok: true } : { error: '记录不存在' })
       return
@@ -595,7 +730,7 @@ async function route(ctx, req, res, url, rest) {
       return
     }
 
-    const run = getRun(decodeURIComponent(match[1]))
+    const run = await getRun(decodeURIComponent(match[1]))
 
     if (!run) {
       sendJson(res, 404, { error: '巡检记录不存在' })
@@ -613,7 +748,7 @@ async function route(ctx, req, res, url, rest) {
     const asciiName = `dbcheck-report-${date}.${format}`
 
     if (format === 'html') {
-      const html = reportHtml(run, templateFor('html'))
+      const html = reportHtml(run, await templateFor('html'))
 
       res.writeHead(200, {
         'content-type': 'text/html; charset=utf-8',
@@ -625,7 +760,7 @@ async function route(ctx, req, res, url, rest) {
     }
 
     if (format === 'docx') {
-      const buffer = reportDocx(run, templateFor('word'))
+      const buffer = reportDocx(run, await templateFor('word'))
 
       res.writeHead(200, {
         'content-type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -638,7 +773,7 @@ async function route(ctx, req, res, url, rest) {
     }
 
     if (format === 'pdf') {
-      const buffer = await htmlToPdf(reportHtml(run, templateFor('html')))
+      const buffer = await htmlToPdf(reportHtml(run, await templateFor('html')))
 
       res.writeHead(200, {
         'content-type': 'application/pdf',
@@ -650,7 +785,7 @@ async function route(ctx, req, res, url, rest) {
       return
     }
 
-    const markdown = reportMarkdown(run, templateFor('markdown'))
+    const markdown = reportMarkdown(run, await templateFor('markdown'))
 
     res.writeHead(200, {
       'content-type': 'text/markdown; charset=utf-8',
@@ -668,7 +803,7 @@ async function route(ctx, req, res, url, rest) {
       return
     }
 
-    const key = url.searchParams.get('preset') || currentPreset()
+    const key = url.searchParams.get('preset') || await currentPreset()
     const preset = PRESET_MAP[key]
 
     if (!preset) throw new Error('不支持的模板风格')
@@ -687,10 +822,10 @@ async function route(ctx, req, res, url, rest) {
   if (rest === '/api/templates') {
     if (req.method === 'GET') {
       sendJson(res, 200, {
-        templates: templateList(),
+        templates: await templateList(),
         variables: TEMPLATE_VARIABLES,
-        presets: presetList(),
-        preset: currentPreset(),
+        presets: await presetList(),
+        preset: await currentPreset(),
       })
       return
     }
@@ -699,7 +834,7 @@ async function route(ctx, req, res, url, rest) {
       const body = await readJson(req)
 
       if (body.preset) {
-        const result = selectPreset(body.preset)
+        const result = await selectPreset(body.preset)
 
         sendJson(res, 200, { ok: true, ...result })
         return
@@ -707,9 +842,9 @@ async function route(ctx, req, res, url, rest) {
 
       if (!body.format) throw new Error('缺少模板格式')
 
-      const template = body.reset ? resetTemplate(body.format) : saveTemplate(body.format, body.body)
+      const template = body.reset ? await resetTemplate(body.format) : await saveTemplate(body.format, body.body)
 
-      sendJson(res, 200, { ok: true, template, presets: presetList(), preset: currentPreset() })
+      sendJson(res, 200, { ok: true, template, presets: await presetList(), preset: await currentPreset() })
       return
     }
 
@@ -719,21 +854,21 @@ async function route(ctx, req, res, url, rest) {
 
   if (rest === '/api/schedules') {
     if (method === 'GET') {
-      sendJson(res, 200, { schedules: listSchedules() })
+      sendJson(res, 200, { schedules: await listSchedules() })
       return
     }
 
     if (method === 'POST') {
       const body = await readJson(req)
-      const schedule = upsertSchedule(body)
+      const schedule = await upsertSchedule(body)
 
-      sendJson(res, 200, { schedule: listSchedules().find((item) => item.id === schedule.id) ?? schedule })
+      sendJson(res, 200, { schedule: (await listSchedules()).find((item) => item.id === schedule.id) ?? schedule })
       return
     }
 
     if (method === 'DELETE') {
       const id = url.searchParams.get('id') ?? ''
-      const removed = removeSchedule(id)
+      const removed = await removeSchedule(id)
 
       sendJson(res, removed ? 200 : 404, removed ? { ok: true } : { error: '计划不存在' })
       return
@@ -750,14 +885,14 @@ async function route(ctx, req, res, url, rest) {
     }
 
     const id = decodeURIComponent(rest.slice('/api/schedules/'.length, -'/run'.length))
-    const schedule = listSchedules().find((item) => item.id === id)
+    const schedule = (await listSchedules()).find((item) => item.id === id)
 
     if (!schedule) {
       sendJson(res, 404, { error: '计划不存在' })
       return
     }
 
-    const source = getSource(schedule.sourceId)
+    const source = await getSource(schedule.sourceId)
 
     if (!source) {
       sendJson(res, 400, { error: '这个计划绑定的数据源已不存在，请编辑计划或重新选择数据源' })
@@ -769,14 +904,12 @@ async function route(ctx, req, res, url, rest) {
 
     pushLog(job, 'info', `手动触发计划「${schedule.name}」`)
     executeJob(job, source, schedule.persist !== false, { trigger: 'schedule', scheduleId: schedule.id })
-      .then(() => {
-        markScheduleRun(id, {
-          status: job.status === 'failed' ? 'failed' : 'success',
-          runId: job.result?.id ?? job.id,
-          score: job.result?.score ?? null,
-          error: job.status === 'failed' ? job.error : undefined,
-        })
-      })
+      .then(() => markScheduleRun(id, {
+        status: job.status === 'failed' ? 'failed' : 'success',
+        runId: job.result?.id ?? job.id,
+        score: job.result?.score ?? null,
+        error: job.status === 'failed' ? job.error : undefined,
+      }))
       .catch(() => {})
 
     sendJson(res, 202, { job: snapshot(job, { withResult: false }) })
@@ -906,15 +1039,13 @@ function registerTool(ctx) {
         if (!demo) throw new Error('没有这个演示实例')
         source = { ...demo, demo: true }
       } else if (args?.sourceId) {
-        source = getSource(args.sourceId)
+        source = await getSource(args.sourceId)
 
         if (!source) throw new Error('数据源不存在')
       } else if (args?.sourceName) {
-        const state = readState()
         const keyword = String(args.sourceName)
 
-        source = state.sources.find((item) => item.name.includes(keyword))
-          ?? state.sources.find((item) => String(item.host).includes(keyword))
+        source = await findSource(keyword)
 
         if (!source) throw new Error(`没有找到名称包含「${keyword}」的数据源`)
       } else if (args?.connection) {
@@ -943,9 +1074,25 @@ function registerTool(ctx) {
       }],
     },
     async execute() {
-      return { sources: listSources() }
+      return { sources: await listSources() }
     },
   })
+}
+
+/**
+ * 启动时初始化状态存储并打印后端信息（位置描述不含密码等敏感信息）
+ * @param {import('@deepseek-ai/cordis').Context} ctx Cordis 上下文
+ */
+function bootstrapStore(ctx) {
+  const log = ctx.logger
+  const status = storeStatus()
+  const where = `${status.driver} · ${status.location}`
+
+  log?.info?.(`[dbcheck] 状态存储后端：${where}，正在初始化…`)
+
+  initStore()
+    .then(() => log?.info?.(`[dbcheck] 状态存储初始化成功（${where}）`))
+    .catch((error) => log?.error?.(`[dbcheck] 状态存储初始化失败（${where}）：${error?.message ?? error}`))
 }
 
 /**
@@ -954,6 +1101,7 @@ function registerTool(ctx) {
  */
 export function apply(ctx) {
   ctx_logger = (message) => ctx.logger?.info?.(message)
+  bootstrapStore(ctx)
   registerRoutes(ctx)
 
   ctx.inject(['tools'], (scope) => registerTool(scope))

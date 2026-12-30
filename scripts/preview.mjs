@@ -4,7 +4,7 @@
  * 用法：node scripts/preview.mjs [--no-shot]
  */
 import { createRequire } from 'node:module'
-import { writeFileSync, mkdirSync, existsSync } from 'node:fs'
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { dirname, join } from 'node:path'
@@ -16,6 +16,16 @@ const outDir = join(root, '.preview')
 process.env.DSH_DBCHECK_DIR = join(outDir, 'state')
 
 mkdirSync(outDir, { recursive: true })
+
+// favicon：仓库根目录 icon.svg 内联成 data URI，静态预览页在 file:// 下也能显示标签图标，不引入外部图片
+let FAVICON = ''
+
+try {
+  FAVICON = `data:image/svg+xml;base64,${readFileSync(join(root, 'icon.svg')).toString('base64')}`
+} catch {
+  // 缺 icon.svg 时预览页不放 favicon，不影响生成与截图
+  FAVICON = ''
+}
 
 const requireFrom = createRequire(join(root, 'package.json'))
 const React = requireFrom('react')
@@ -184,6 +194,7 @@ function page(title, content, options = {}) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title}</title>
+${FAVICON ? `<link rel="icon" type="image/svg+xml" href="${FAVICON}">` : ''}
 <style>
   html, body { margin: 0; height: 100%; background: #eef1f4; font-family: "PingFang SC", "Microsoft YaHei", system-ui, sans-serif; }
   body { padding: ${options.full ? '0' : '22px'}; box-sizing: border-box; }
@@ -273,8 +284,8 @@ const rulesHtml = renderToStaticMarkup(React.createElement(RulesView, {
   type: 'mysql',
   product: 'tidb',
   families: meta.families,
-  rules: ruleList('tidb'),
-  stats: ruleStats('tidb'),
+  rules: await ruleList('tidb'),
+  stats: await ruleStats('tidb'),
   onType: () => {},
   onProduct: () => {},
   onToggle: () => {},

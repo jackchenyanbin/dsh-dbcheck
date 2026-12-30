@@ -17,7 +17,8 @@ DSH Web ──► client.js（浏览器半片，__ModuleLoader__ 注册；含内
               │  fetch /dbcheck/api/*
               ▼
            index.js（Host 半片，ctx.webServer.register prefix /dbcheck）
-              ├─ lib/store.js      数据源 / 历史 / 规则维护 / 原子写
+              ├─ lib/store.js      状态存储门面：数据源 / 历史 / 规则覆盖 / 模板 / 定时计划 + 运行时切换
+              ├─ lib/store/*       存储配置（env + store.json）、schema 与 sqlite/mysql/postgres 三后端
               ├─ lib/progress.js   采集进度 reporter（AsyncLocalStorage）
               ├─ lib/jobs.js       巡检任务表（进度 / 步骤 / 日志 / 结果）
               ├─ lib/ruleconfig.js 规则目录、启停与等级覆盖
@@ -34,6 +35,17 @@ DSH Web ──► client.js（浏览器半片，__ModuleLoader__ 注册；含内
 ```
 
 分层原则：采集层只负责把库里的东西变成普通对象（`params` / `status` / `sessions` / `tables` / `users` …），规则层只做判断，展示层只做渲染。任何一层挂掉都不拖垮另外两层——采集按章节 try/catch，规则逐条 try/catch，失败进 `warnings`。
+
+### 存储层：可切换后端、启动日志与运行时切换
+
+- 后端：`lib/store/backends/{sqlite,mysql,postgres}.js` 实现同一套异步接口（`init / all / get / run / close`），首次 `init()` 建库、建表与索引；`lib/store.js` 门面负责拼 SQL、行↔对象映射与业务裁剪。SQLite 用 Node 内置 `node:sqlite`（需 22.5+），MySQL / PG 复用 `mysql2` / `pg`，零新增依赖。
+- 配置解析：`lib/store/config.js` 先读 `<数据目录>/store.json`（设置页运行时切换的持久化结果，含连接凭据），没有再回退环境变量 `DSH_DBCHECK_STORE` 及连接变量。连接信息不能存进「被它管理的库」，故独立成 store.json。
+- 懒初始化：首次读写才 `init()`，单例 `readyPromise` 防并发重入；`apply()` 里 `bootstrapStore` 主动触发一次并打印启动日志——后端类型 + 位置描述（SQLite 文件路径 / `user@host:port/db`，**不含密码**）+ 初始化成功或失败原因，配置问题在启动即暴露。
+- 运行时切换（设置页「存储」）：`switchStoreBackend` 先对候选后端独立 `init()` 验证「可连且能建表」，通过才替换内存中的 CONFIG / 后端并关闭旧后端、`persistStoreConfig` 写 store.json；任一环节失败原后端毫发无损（自动回退）并抛错给界面展示。切换返回 `needsRestart: true`，界面提示建议重启。
+- 切换保护：`storeWarnings()` 汇总「后端已初始化 / 有巡检任务在跑 / 有定时任务在跑」；`POST /api/store/switch` 未带 `confirm` 时只返回 `{ needConfirm, warnings }`，前端二次确认后才真正切换。
+- 免重启重载：`POST /api/store/reload`（`reloadStoreBackend`）重新解析 store.json / 环境变量并热替换当前后端，用于绕过设置页、直接改了磁盘配置或环境变量后让运行中的进程立即生效；与切换共用「先验证再替换、失败自动回退」逻辑，但不回写 store.json（避免把仅由 env 推导的配置固化到磁盘），返回 `changed` 标记配置是否真的变了。
+- 脱敏：`storeStatus()` 与所有对外响应、日志只暴露 `driver / location / initialized / passwordSet / conn(host·port·user·database)`；密码只在服务端内存中的 CONFIG 与解密后的 `getSource` 结果里以明文流转，落库 / 落 store.json 均为密文。
+- 凭据加密：`lib/store/crypto.js` 用 AES-256-GCM 对数据源密码与存储后端连接密码做可逆加密后再落库 / 落 store.json（密文格式 `v1:keyId:iv:tag:cipher`，每条随机 IV、带认证标签防篡改）。密钥分层解析：环境变量 `DSH_DBCHECK_SECRET_KEY` > 数据目录 `secret.key`（0600）> 首次自动生成；密钥与密文分离，单独泄露数据库文件 / 备份 / store.json 拿不到明文。`upsertSource` 写前加密、`getSource`/`findSource` 读后解密，采集层拿到的仍是明文，无需改动；存量明文（无 `v1:` 前缀）原样透传，向后兼容并随下次保存惰性迁移。丢失密钥将无法解密，需妥善备份（crypto.js 刻意不 import config.js，避免与 config 的循环依赖在加载期触发 TDZ）。另提供一次性全量迁移：`store.migrateSourceSecrets()`（当前生效后端）与 `config.migratePersistedSecrets()`（只改密码列 / 字段、不动其它数据，已是密文则跳过，支持 `dryRun` 只统计）；`store.migrateAllBackends({dryRun})` 在此基础上一次扫描 SQLite / MySQL / PostgreSQL 三种后端（核心抽为 `migrateSourceSecretsOn(backend)`），当前生效后端用已解析的 CONFIG（含密码），其余后端仅在 `hasConnEnv`（存在 `DSH_DBCHECK_MYSQL_*` / `DSH_DBCHECK_PG_*` 前缀）为真时才连接，SQLite 无库文件则跳过，各后端独立 try/catch/finally close 互不影响，返回逐后端报告。由 `scripts/migrate-secrets.mjs`（`npm run migrate-secrets`，可加 `--dry-run`）驱动，把存量明文一次性就地转密文。
 
 ### 类型扩展：注册表驱动
 
@@ -130,6 +142,10 @@ DSH Web ──► client.js（浏览器半片，__ModuleLoader__ 注册；含内
 | POST | `/api/schedules` | 新增或更新计划：`{ id?, name, sourceId, mode, time?, weekdays?, intervalMinutes?, at?, enabled?, persist?, catchUp?, note? }`，保存时重算 `nextRunAt` |
 | DELETE | `/api/schedules?id=` | 删除计划（历史保留） |
 | POST | `/api/schedules/:id/run` | 立即按计划执行一次：返回 `202 { job }`，完成后回写计划状态 |
+| GET | `/api/store` | 当前存储状态（`driver / location / initialized / passwordSet / keySource / conn`，不含密码）+ 可用后端 + 运行中警告 + 密码加密统计 `secrets`（`{total, encrypted, plaintext}`，后端不可用时 `null`） |
+| POST | `/api/store/test` | 验证候选后端可连接并建表，不触碰现网；返回 `{ ok, error? }` |
+| POST | `/api/store/switch` | 运行时切换存储后端；有警告且未 `confirm` 时返回 `{ needConfirm, warnings }`，成功返回 `{ ok, store, needsRestart }`，失败自动回退并返回 `{ ok:false, error, store }` |
+| POST | `/api/store/reload` | 重新读取 store.json / 环境变量并热替换当前后端，无需重启进程；有警告且未 `confirm` 时返回 `{ needConfirm, warnings }`，成功返回 `{ ok, store, changed, needsRestart:false }`，失败自动回退 |
 
 响应头细节：报告下载用 ASCII 回退文件名 + `filename*=UTF-8''`，因为 Node 的 header 只接受 latin1。
 
@@ -167,25 +183,23 @@ warnings [string]  demo boolean  summary string
 trigger 'manual' | 'schedule'   scheduleId string | null
 ```
 
-`state.json`（`~/.dsh/dsh-dbcheck/`，可用 `DSH_DBCHECK_DIR` 覆盖）：
+状态数据落在关系型后端（默认 SQLite `<数据目录>/state.db`，可切 MySQL / PostgreSQL；数据目录 `~/.dsh/dsh-dbcheck`，可用 `DSH_DBCHECK_DIR` 覆盖）。表结构见 `lib/store/schema.js`：`sources / runs / rules / templates / settings / schedules`；`score / sourceId / status / finishedAt` 等拆为真实列以便 SQL 分析，`counts / dimensions / findings / metrics / sections / logs` 等嵌套结构序列化为 JSON 列。
 
-```
-{ version, sources: [...], runs: [...], rules: {}, templates: {}, schedules: [...], updatedAt }
-```
+`rules`（规则覆盖表）只存被改过的项（`{ ruleId, enabled?: 0, severity? }`），为空即全部默认；规则元信息与默认等级由 `lib/ruleconfig.js` 用演示上下文推导，避免手写两份清单。
 
-`rules` 只存被改过的项（`{ [ruleId]: { enabled?: false, severity?: 'low' } }`），为空即全部默认；规则元信息与默认等级由 `lib/ruleconfig.js` 用演示上下文推导，避免手写两份清单。
+`templates` 只存自定义过的格式（`markdown / html / word` 各一行），没有对应行就用 `lib/report.js` 里的默认模板；「恢复默认」就是删掉对应行。
 
-`templates` 只存自定义过的格式（`{ markdown?, html?, word? }`），没有键就用 `lib/report.js` 里的默认模板；「恢复默认」就是删掉对应键。
+`schedules` 每行：`id / name / sourceId / enabled / mode / time / weekdays / intervalMinutes / at / persist / catchUp / note / nextRunAt / lastRunAt / lastRunId / lastStatus / lastScore / lastError / runCount / createdAt / updatedAt`。`nextRunAt` 持久化是为了重启后仍能判断哪些是「关闭期间错过的」。
 
-`schedules` 每项：`id / name / sourceId / enabled / mode / time / weekdays / intervalMinutes / at / persist / catchUp / note / nextRunAt / lastRunAt / lastRunId / lastStatus / lastScore / lastError / runCount / createdAt / updatedAt`。`nextRunAt` 持久化是为了重启后仍能判断哪些是「关闭期间错过的」。
+写入走行级 upsert / 局部 update，天然并发安全，不再有整文档覆盖与「临时文件 + rename」原子写；历史不再限制条数（原 state.json 的全局 40 / 单源 20 裁剪是文件体积护栏），只保留单条日志与风险项字段的长度护栏。
 
-写入走临时文件 + rename 的原子写，权限 0600；每日首写备份一份，最多 5 份；JSON 解析失败时改名留档并重建，避免插件因为一个坏文件起不来。
+`<数据目录>/store.json` 单独保存「当前选用哪个存储后端」的连接配置（连接凭据加密后落盘，见存储层「凭据加密」），加载时优先于环境变量；它不存业务数据，只解决「连接信息不能存进被它管理的库」的引导问题。
 
 ## 8. 界面
 
 八个视图，共用一套「左栏 200px + 顶栏 56px」的壳：
 
-- **壳**：左侧白色导航（品牌区 56、菜单行 34、当前项浅蓝底 + 左侧 2px 主色条 + 数量徽标、底部设置与版本），右侧 56px 顶栏只放面包屑「首页 / 当前页」，不放任何业务按钮；内容区浅灰底 `#f0f2f5`，内边距 16 / 24，卡片间距 16。整页不放大标题，操作一律收在卡片里。
+- **壳**：左侧白色导航（品牌区 56、菜单行 34、当前项浅蓝底 + 左侧 2px 主色条 + 数量徽标、底部设置与版本），右侧 56px 顶栏放工作台多页签栏（每个已打开视图一个页签：图标 + 标签 + 关闭 X，首页「总览」固定不可关；支持点击切换、右键菜单关闭其他 / 关闭右侧 / 关闭全部、横向滚动与拖拽排序），不放任何业务按钮；页签下用 keep-alive 多面板承载视图（`.db-tabpane` 全部挂载、仅激活项可见），切换页签保留各视图内部状态与滚动位置；已打开页签与激活视图持久化到 `sessionStorage`（`readSavedTabs` 恢复，异常兜底回首页「总览」），刷新后自动还原；内容区浅灰底 `#f0f2f5`，内边距 16 / 24，卡片间距 16。整页不放大标题，操作一律收在卡片里。
 - **巡检入口**：总览「健康评分」卡右上角一个「开始巡检」（对当前数据源再跑一次），数据源为空或没有结果时由空状态的「立即巡检 / 跑一遍演示」接手；换数据源在数据源页，行内「巡检」直接开跑。
 - **总览**：6 张指标卡（评分、四档风险、耗时）→ 评分环 / 五维条 / 风险分布三栏 → 优先处理 Top5 + 关键指标 6 格 → 实例信息 + 导出。
 - **问题清单**：4 张统计卡可点选筛等级 → 查询卡（关键词 / 等级 / 维度）→ 表格（等级、问题、维度、规则号、依据、操作）+ 状态页签（带数量）+ 分页；点行开右侧抽屉。
@@ -195,6 +209,7 @@ trigger 'manual' | 'schedule'   scheduleId string | null
 - **数据源**：4 张统计卡 + 查询卡（关键词 / 类型，主操作「新增数据源」）+ 数据源表格（名称、类型、地址、账号、默认库、上次巡检、评分、操作）+ 驱动状态；演示实例默认展示 10 个，可展开全部。
 - **规则库**：4 张统计卡（全部 / 适用 / 已停用 / 自定义）+ 查询卡 + 页签（按协议族）+ 六列表格（启停、编号、名称、维度、等级、等级覆盖），每列都有筛选行；不适用规则置灰。
 - **报告模板**：风格套件先预览后切换（五套），下方 Markdown / HTML / Word 页签 + 等宽编辑器 + 变量 chips，底部保存 / 恢复默认。
+- **设置 · 存储**：当前后端卡片（类型 + 位置 + 是否已配置密码）+ 密钥来源与密码加密状态区（读 `store.keySource` 与 `secrets`：密钥来源映射为环境变量 / 数据目录 `secret.key` / 首次自动生成；密码加密按 `total===0` / `plaintext>0`（is-warn，提示运行 `npm run migrate-secrets`）/ 全加密（is-ok）三态展示，`secrets` 为 `null` 时显示状态未知）+ 运行中警告条 + SQLite / MySQL / PostgreSQL 三选一；选远程后端展开连接表单与「测试连接」，「保存并切换」走二次确认，成功后提示建议重启、失败提示已自动回退。另提供「重载配置」按钮，调 `POST /api/store/reload` 重读 store.json / 环境变量热替换后端，命中运行中警告同样二次确认，成功后刷新当前后端并区分「已重载 / 配置未变化」。状态未就绪时先显示「正在读取存储状态」占位再挂载表单，避免首屏初值不同步。
 
 视觉实现：
 
@@ -424,7 +439,7 @@ trigger 'manual' | 'schedule'   scheduleId string | null
 - **改报告模板**：优先在面板「报告模板」里改；要改内置默认值，编辑 `lib/report.js` 的 `DEFAULT_TEMPLATES`。模板占位 `{{content}}` 是正文，其余变量见 `TEMPLATE_VARIABLES`。
 - **换 PDF 渲染器**：`lib/pdf.js` 只依赖本机 Chromium；如果部署环境没有浏览器，可换 `DSH_DBCHECK_CHROME` 指定路径，或替换 `htmlToPdf()`。
 - **加一种库**：在 `lib/types.js` 的 `ENGINES` 加元数据；协议族已存在则无需写采集器；新协议写 `lib/collect/xxx.js` 并在 `lib/collect/registry.js` 的 `FAMILIES` 注册（含规则与演示键）；规则写 `lib/rules/xxx.js`；采集明细在 `lib/sections.js` 加一个分支。主流程（index / engine / 面板）不需要改。
-- **加一个视图**：`client/ui.js` 里加组件 + `VIEWS` 常量，`Panel` 的 `view` 状态机接入，侧栏入口自动出现。
+- **加一个视图**：`client/ui.js` 里加组件 + `VIEWS` 常量，`Panel` 的 `view` / `tabs` 状态机接入（导航与页签统一走 `openTab(key)`，视图内容在 `renderView(key)` 里分支），侧栏入口与页签标签 / 图标（`TAB_LABELS` / `TAB_ICONS`）自动出现。页签状态持久化到 `sessionStorage`，`readSavedTabs` 按 `TAB_LABELS` 的键集合校验有效性，新视图键无需额外登记即可被恢复。
 - 改完 UI 必须 `npm run build` 重新生成 `client.js`（构建脚本会把 `lib/util.js`、`lib/types.js` 与 `client/icons.js` 内联进浏览器半片，保证前后端口径一致）。
 
 ## 11. 自检
@@ -433,7 +448,8 @@ trigger 'manual' | 'schedule'   scheduleId string | null
 | --- | --- |
 | `smoke.mjs` | 引擎评分、等级、报告结构、二十三套演示数据、真实 SQLite 采集 |
 | `collect-smoke.mjs` | 假 HTTP 服务验 ClickHouse 采集与 `FORMAT JSON`；假 RESP 服务验 Redis 采集、CONFIG 多参数降级与密码脱敏 |
-| `route-smoke.mjs` | 假 Cordis ctx + 真 HTTP：meta / 异步任务与进度 / 失败落库 / 规则启停与等级覆盖 / 报告（MD / HTML / Word / PDF）/ 模板保存与恢复 / 定时计划 CRUD、校验、立即执行、调度触发与错过跳过 / 历史 / 数据源 CRUD / 工具 |
-| `render-smoke.mjs` | jsdom 挂载 Panel：导航、抽屉、章节、历史「定时」标记、规则库开关、模板编辑器、定时计划列表与表单、失败日志弹层 |
+| `store-smoke.mjs` | 三后端 CRUD / 并发 / 级联，运行时切换、失败自动回退、`testStoreBackend` 不改现网，配置持久化与脱敏，凭据 AES-256-GCM 加解密 / 防篡改 / 落库密文直查 / 存量明文兼容 / 一次性迁移（sources 与 store.json 的 dry-run・执行・幂等・还原），`secretsStatus` 统计与 `migrateAllBackends` 三后端扫描（当前 sqlite 迁移、未配置 mysql/pg 跳过） |
+| `route-smoke.mjs` | 假 Cordis ctx + 真 HTTP：meta / 异步任务与进度 / 失败落库 / 规则启停与等级覆盖 / 报告（MD / HTML / Word / PDF）/ 模板保存与恢复 / 定时计划 CRUD、校验、立即执行、调度触发与错过跳过 / 历史 / 数据源 CRUD / 存储状态与切换（`/api/store*`、`keySource`、`secrets`、needConfirm、自动回退）/ 工具 |
+| `render-smoke.mjs` | jsdom 挂载 Panel：导航、抽屉、章节、历史「定时」标记、规则库开关、模板编辑器、定时计划列表与表单、失败日志弹层、设置·存储页加载占位 / 同类型改配 / 切换确认与重启提示 / 重载配置确认与刷新 / 工作台多页签走查（页签栏 role、keep-alive 面板数与页签数一致、首页不可关、点击切换、关闭 X 同步移除面板、右键菜单关闭其他、刷新后从 `sessionStorage` 恢复已打开页签与激活视图 / 非法数据兜底回首页 / 无效键过滤去重补首页）|
 | `build-client.mjs --check` | 构建产物与源码是否同步 |
 | `preview.mjs` | 生成静态预览页 + Chrome 截图（用于视觉回归） |

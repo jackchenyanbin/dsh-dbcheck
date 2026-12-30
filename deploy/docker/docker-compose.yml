@@ -1,0 +1,81 @@
+# 单机 / 本地 Docker 编排。（本文件在 deploy/docker/，下面命令均从仓库根执行，故带 -f）
+#
+# 默认用内置 SQLite 存储，一条命令起面板：
+#   起服务：docker compose -f deploy/docker/docker-compose.yml up -d --build
+#   访问：  http://localhost:8080/
+#   看日志：docker compose -f deploy/docker/docker-compose.yml logs -f dbcheck
+#   停服务：docker compose -f deploy/docker/docker-compose.yml down          （加 -v 会一并删除数据卷，慎用）
+#
+# 改用外部 MySQL 作为存储后端（多实例共享 / 按条件做 SQL 分析）：
+#   DSH_DBCHECK_STORE=mysql docker compose -f deploy/docker/docker-compose.yml --profile mysql-store up -d --build
+#   这会同时拉起一个 MySQL 8.4，并把面板存储切到它；密码等用环境变量注入，生产请改用 secret 管理。
+
+services:
+  dbcheck:
+    build:
+      # 构建上下文为仓库根（本文件在 deploy/docker/，../.. 即根）；.dockerignore 也在根
+      context: ../..
+      # dockerfile 相对 context 解析，故指向 deploy/docker/Dockerfile
+      dockerfile: deploy/docker/Dockerfile
+    image: dsh-dbcheck:0.3.0
+    container_name: dsh-dbcheck
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8080
+      NODE_ENV: production
+      # SQLite（默认）：库文件落在 /data/state.db，由下面的命名卷持久化
+      DSH_DBCHECK_DIR: /data
+      # 存储后端选择：默认 sqlite；用 mysql-store profile 时把它设为 mysql 即切到下面的 MySQL
+      DSH_DBCHECK_STORE: ${DSH_DBCHECK_STORE:-sqlite}
+      # 以下 MySQL 连接参数仅在 DSH_DBCHECK_STORE=mysql 时被使用
+      DSH_DBCHECK_MYSQL_HOST: dbcheck-mysql
+      DSH_DBCHECK_MYSQL_PORT: "3306"
+      DSH_DBCHECK_MYSQL_USER: dbcheck
+      DSH_DBCHECK_MYSQL_PASSWORD: ${MYSQL_PASSWORD:-dbcheck_pwd}
+      DSH_DBCHECK_MYSQL_DATABASE: dsh_dbcheck
+      # 数据源密码加密密钥：不设置则首次自动在 /data/secret.key 生成（0600）
+      # DSH_DBCHECK_SECRET_KEY: ${DSH_DBCHECK_SECRET_KEY:-}
+    volumes:
+      - dbcheck-data:/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/dbcheck/api/meta').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+    # MySQL 未随 profile 启动时不阻塞（required: false）；启动时等它就绪再拉起面板
+    depends_on:
+      dbcheck-mysql:
+        condition: service_healthy
+        required: false
+
+  # 可选的外部 MySQL 存储后端。仅在 --profile mysql-store 时启动。
+  dbcheck-mysql:
+    image: mysql:8.4
+    profiles: ["mysql-store"]
+    container_name: dsh-dbcheck-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root_pwd}
+      MYSQL_DATABASE: dsh_dbcheck
+      MYSQL_USER: dbcheck
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-dbcheck_pwd}
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    volumes:
+      - dbcheck-mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-p${MYSQL_ROOT_PASSWORD:-root_pwd}"]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 12
+    # 默认不对外暴露端口；需要本机连库调试时取消下面两行注释
+    # ports:
+    #   - "3307:3306"
+
+volumes:
+  dbcheck-data:
+  dbcheck-mysql-data:
